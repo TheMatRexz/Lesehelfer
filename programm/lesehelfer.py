@@ -33,10 +33,14 @@ for _d in (DATEN, PROTOKOLL):
 EINST_DATEI = os.path.join(DATEN, "einstellungen.json")
 
 # ---------------------------------------------------------------- Updates
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 UPDATE_QUELLE = "https://raw.githubusercontent.com/TheMatRexz/Lesehelfer/main/"
 UPDATE_MERKER = os.path.join(DATEN, "gerade_aktualisiert.txt")
 UPDATE_ABSTAND = 6 * 3600     # während das Programm läuft: alle 6 Stunden nachsehen
+# Öffentliche Schlüssel (Ed25519): nur Updates mit passender Unterschrift werden angenommen.
+# Der erste ist der normale Schlüssel, der zweite der Notfall-Schlüssel (ausgedruckt beim Entwickler).
+UPDATE_SCHLUESSEL = ["13d4ea2b6635840cf08a36c20d5c6c6dbe87406759aaa92d8e4f486ab1ac1ebc",
+                     "3d04a395d021fe1daae4016bf9f80280c8362e13ac1f362a9b6a285c82b22c1b"]
 LOGS_BEHALTEN = 10                 # so viele Sitzungs-Protokolle bleiben erhalten
 LANGZEIT_TAGE = 14            # mit "langzeit" in fehlersuche.txt
 LOG_MAX_BYTES = 5 * 1024 * 1024    # ab dieser Größe wird eine neue Teil-Datei begonnen
@@ -52,6 +56,17 @@ def fehlersuche(schalter):
             return schalter in f.read().lower()
     except OSError:
         return False
+
+def lt(text, laenge=None):
+    """Vorgelesener Text fürs Protokoll (Datenschutz): normal nur die Länge, z. B. "[42 Zeichen]".
+    Im Klartext nur, wenn in daten\\fehlersuche.txt das Stichwort "texte" steht."""
+    if text is None:
+        return text
+    t = str(text)
+    if fehlersuche("texte"):
+        return t[:laenge] if laenge else t
+    return f"[{len(t)} Zeichen]"
+
 
 # Ohne Konsole (pythonw) Ausgaben in eine Log-Datei schreiben
 import multiprocessing as _mp
@@ -258,7 +273,7 @@ FUNKTIONEN = [  # (Schlüssel, Anzeigename, Standardtaste)
     ("wiederholen", "Nochmal vorlesen", "f10"),
     ("stimme", "Frau / Mann", "f7"),
     ("markieren", "Textfeld markieren", "f8"),
-    ("beenden", "Beenden", "ctrl+q"),
+    ("beenden", "Beenden", ""),          # frei: Strg+Q wurde zu leicht aus Versehen gedrückt
     ("maus", "Text unter der Maus", ""),   # absichtlich frei: jeder legt sie selbst fest
     ("vr", "VR: Text in der Blickmitte", ""),   # Ersatz/Ergänzung zur Controller-Taste
 ]
@@ -290,11 +305,15 @@ class Einstellungen:
         "rueckmeldung": "ton",       # ton / ansage / beides / aus
         "reiter": "spiele",          # zuletzt offener Reiter
         "modus": "spiele",           # was gerade vorliest: spiele / desktop / vr (folgt dem Reiter)
-        "vr": {"modus": "taste", "wartezeit": 1.5, "bereich": "mittel", "uebersetzen": True,
-               "fenster": "", "knopf": None},
+        "vr": {"modus": "taste", "wartezeit": 1.5, "uebersetzen": True,
+               "fenster": "", "knopf": None, "tafel": "blick",   # Texttafel: blick / hand / aus
+               "tafel_hand": "rechts",          # links / rechts / auto (andere Hand als die Lese-Taste)
+               "tafel_immer": False,            # am Handgelenk dauerhaft sichtbar
+               "tafel_lagen": {}},              # gegriffene Lagen: blick / hand_links / hand_rechts
         "desktop": {"an": False, "modus": "taste", "wartezeit": 1.0, "rahmen": True, "uebersetzen": True},
         "in_uebertragung_sichtbar": True,
         "rechner": "auto",           # Texterkennung auf: auto / cpu / gpu
+        "updates": "fragen",         # beim Start nach Updates schauen: fragen / aus
     }
 
     def __init__(self):
@@ -303,14 +322,33 @@ class Einstellungen:
             with open(EINST_DATEI, encoding="utf-8") as f:
                 geladen = json.load(f)
             self.d.update(geladen)
+            if "stimme_gefragt" not in geladen:   # wer schon Einstellungen hat, wird nicht gefragt
+                self.d["stimme_gefragt"] = True
+                self._gleich_speichern = True
             for k, _, t in FUNKTIONEN:
                 self.d["tasten"].setdefault(k, t)
+            # Einmalig: das frühere vorgegebene Strg+Q zum Beenden herausnehmen.
+            # Wer danach selbst eine Taste einträgt, behält sie (Merker "beenden_frei").
+            if not self.d.get("beenden_frei"):
+                if self.d["tasten"].get("beenden") == "ctrl+q":
+                    self.d["tasten"]["beenden"] = ""
+                    log("Taste Strg+Q fürs Beenden herausgenommen (jetzt frei)")
+                self.d["beenden_frei"] = True
+                self._gleich_speichern = True
         except FileNotFoundError:
+            # Allererster Start: bis zur Antwort auf die Startfrage nichts ins Internet schicken
+            self.d["stimme_gefragt"] = False
+            self.d["ki_stimmen"] = False
             self._alte_dateien_uebernehmen()
         except Exception as e:
             log("Einstellungen nicht lesbar:", e)
-        if self.d["profil"] not in self.d["profile"]:
+        if not isinstance(self.d.get("profile"), dict) or not self.d["profile"]:
+            log("Einstellungen ohne Profile – nehme die Grundeinstellung")
+            self.d["profile"] = json.loads(json.dumps(self.STANDARD["profile"]))
+        if self.d.get("profil") not in self.d["profile"]:
             self.d["profil"] = next(iter(self.d["profile"]))
+        if getattr(self, "_gleich_speichern", False):
+            self.speichern()
 
     def _alte_dateien_uebernehmen(self):
         """Übernimmt Bereich und Stimme aus der älteren Version."""
@@ -460,7 +498,7 @@ class RapidOCRMotor:
                     continue
                 text = " ".join(tt).strip() if tt else ""
                 if text and ss and min(ss) >= 0.6 and len(text) >= 3:
-                    log("Übersehene Zeile gefunden:", text)
+                    log("Übersehene Zeile gefunden:", lt(text))
                     neu.append([text, float(links), float(y1), float(y2 - y1), float(rechts - links), min(ss)])
 
         # direkt unter der letzten und über der ersten Zeile nachsehen (z. B. wenn ein Pfeil die Zeile stört)
@@ -486,7 +524,7 @@ class RapidOCRMotor:
                 continue
             n, anteil = zeilen_guete(text)
             if n >= 2 and anteil >= 0.8:
-                log("Zeile am Rand gefunden:", text)
+                log("Zeile am Rand gefunden:", lt(text))
                 neu.append([text, float(links), float(y1), float(y2 - y1), float(rechts - links), min(ss)])
         return neu
 
@@ -693,9 +731,23 @@ def bereinigen(text):
     text = re.sub(r"[|_~^`<>{}\[\]\\]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"[▼►▶•·*#]+$", "", text).strip()
-    # Pixel-Schriften: auseinandergerissene Buchstaben wieder zusammenfügen ("erhel l t" -> "erhellt")
-    text = re.sub(r"\b(\w{2,})((?: [a-zäöüßI](?=[\s.,!?…]|$))+)",
-                  lambda m: m.group(1) + m.group(2).replace(" ", ""), text)
+    # Pixel-Schriften: auseinandergerissene Buchstaben wieder zusammenfügen ("erhel l t" -> "erhellt").
+    # Das englische "I" bleibt immer allein; ein einzelnes "a" wird nur angehängt, wenn dabei ein
+    # bekanntes Wort entsteht und das Wort davor allein keins ist ("I have a dog" bleibt so).
+    # Ein einzelnes "I" ist bei Pixel-Schriften oft ein kleines "l" ("al I e" -> "alle") – auch
+    # das nur, wenn dabei ein bekanntes Wort entsteht ("But I think" bleibt so).
+    def _zusammen(m):
+        teile = m.group(2).split()
+        if "a" in teile or "I" in teile:
+            ganz = (m.group(1) + "".join(teile).replace("I", "l")).lower()
+            vorne = m.group(1).lower()
+            bekannt = [w for w in (woerterbuch("de"), woerterbuch("en")) if w]
+            # Wort davor allein schon echt und nur EIN Buchstabe dahinter ("But I", "have a") -> so lassen
+            if not any(ganz in w for w in bekannt) or (len(teile) == 1 and any(vorne in w for w in bekannt)):
+                return m.group(0)
+            return m.group(1) + "".join(teile).replace("I", "l")
+        return m.group(1) + "".join(teile)
+    text = re.sub(r"\b(\w{2,})((?: [a-zäöüßI](?=[\s.,!?…]|$))+)", _zusammen, text)
     # "ß" am Wortanfang ist ein "B" ("ßursche" -> "Bursche")
     text = re.sub(r"\bß(?=[a-zäöü])", "B", text)
     # "gefährl icher", "Natürl ich" -> zusammen
@@ -712,7 +764,7 @@ def bereinigen(text):
 def echte_woerter(text):
     anzahl = 0
     for w in re.findall(r"\w{2,}", text.lower()):
-        if any(w in m or (len(w) >= 4 and m in w) for m in MENUE_WOERTER):
+        if any(w == m or (len(w) >= 4 and (w in m or m in w)) for m in MENUE_WOERTER):
             continue
         anzahl += 1
     return anzahl
@@ -863,11 +915,64 @@ def textguete(text):
     return n * anteil
 
 
+def wortanteil(text):
+    """Anteil echter Wörter (deutsch oder englisch) in einer Zeile, 0..1.
+    None, wenn die Zeile zu kurz ist oder kein Wörterbuch da ist.
+    Unbekannte großgeschriebene Wörter können Namen sein ("Zariman", "Entrati") und zählen halb."""
+    wbs = [w for w in (woerterbuch("de"), woerterbuch("en")) if w]
+    woerter = re.findall(r"[A-Za-zÄÖÜäöüß]{2,}", text)
+    if not wbs or len(woerter) < 3:
+        return None
+    punkte = 0.0
+    for w in woerter:
+        if any(w.lower() in wb for wb in wbs):
+            punkte += 1
+        elif w.isupper():
+            punkte += 0.5
+        elif w[:1].isupper() and len(w) >= 3:
+            punkte += 0.3
+    return punkte / len(woerter)
+
+
+def kurzes_kauderwelsch(text):
+    """Für kurze Zeilen (1–2 Wörter), bei denen wortanteil() nicht greift: "Tu nd", "Au rE".
+    Namen ("Sunfoxi"), Schilder ("STAFF", "HP") und Zahlen ("Lv 5") bleiben erhalten."""
+    woerter = re.findall(r"[A-Za-zÄÖÜäöüß]+", text)
+    if not woerter or len(woerter) > 2 or re.search(r"\d", text):
+        return False
+    wbs = [w for w in (woerterbuch("de"), woerterbuch("en")) if w]
+    for w in woerter:
+        if w.isupper() or len(w) == 1 or (w[0].isupper() and len(w) <= 3 and w[1:].islower()
+                                          and not re.search(r"[aeiouyäöü]", w[1:])):
+            continue   # Schilder ("HP") und Abkürzungen ("Lv", "Nr", "Dr")
+        if re.match(r"^[a-zäöüß]+[A-ZÄÖÜ]", w):          # "rE": klein, dann groß
+            return True
+        if not re.search(r"[aeiouyäöüAEIOUYÄÖÜ]", w):      # "nd": kein Selbstlaut
+            return True
+        if len(w) == 2 and w.islower() and wbs and not any(w in wb for wb in wbs):
+            return True
+    return False
+
+
+KAUDERWELSCH_GRENZE = 0.75   # darunter gilt eine Zeile als unlesbar (z. B. Text blendet gerade ein/aus)
+
+
 def _gute_zeilen(roh):
     alle = []
     for text, x, y, h, b in roh:
         text = bereinigen(text)
         if not text:
+            continue
+        # Kauderwelsch weglassen: Text, der gerade ein- oder ausgeblendet wird, ist blass und wird
+        # falsch erkannt ("Coi nicht co horoblaccand oltor Monn"). Er wird gelesen, sobald er klar ist.
+        wa = wortanteil(text)
+        if wa is None and kurzes_kauderwelsch(text):
+            if fehlersuche("rohdaten"):
+                log("Kurzes Kauderwelsch weggelassen:", text)
+            continue
+        if wa is not None and wa < KAUDERWELSCH_GRENZE:
+            if fehlersuche("rohdaten"):
+                log("Kauderwelsch weggelassen:", text, round(wa, 2))
             continue
         n, anteil = zeilen_guete(text)
         alle.append({"text": text, "x": x, "y": y, "h": max(h, 1), "b": b, "n": n, "anteil": anteil})
@@ -1005,6 +1110,8 @@ def text_finden(ocr, img, schrift, sprache):
     if img.width > 1800:  # großer Bereich: verkleinern, damit es schnell bleibt
         f = 1800 / img.width
         img = img.resize((1800, max(1, int(img.height * f))), Image.LANCZOS)
+    # bild_vorbereiten() vergrößert kleine Bilder – die gefundenen Koordinaten sind dann größer
+    fg = f * (VERGROESSERUNG if img.height < 400 else 1)
     arten = ["normal", "hell"] if schrift == "auto" else [schrift]
     beste_zeilen, beste_art, beste_punkte = [], None, 0
     for art in arten:
@@ -1018,15 +1125,15 @@ def text_finden(ocr, img, schrift, sprache):
 
     # ---- 2. Durchgang: Textblock vergrößert und kontrastreich nochmal lesen
     try:
-        h = max(z["h"] for z in beste_zeilen) / f
-        x1 = min(z["x"] for z in beste_zeilen) / f - h
-        y1 = min(z["y"] for z in beste_zeilen) / f - 0.7 * h
-        x2 = max(z["x"] + (z["b"] or z["h"] * len(z["text"]) * 0.6) for z in beste_zeilen) / f + h
-        y2 = max(z["y"] + z["h"] for z in beste_zeilen) / f + 0.7 * h
+        h = max(z["h"] for z in beste_zeilen) / fg
+        x1 = min(z["x"] for z in beste_zeilen) / fg - h
+        y1 = min(z["y"] for z in beste_zeilen) / fg - 0.7 * h
+        x2 = max(z["x"] + (z["b"] or z["h"] * len(z["text"]) * 0.6) for z in beste_zeilen) / fg + h
+        y2 = max(z["y"] + z["h"] for z in beste_zeilen) / fg + 0.7 * h
         box = (max(0, int(x1)), max(0, int(y1)), min(original.width, int(x2)), min(original.height, int(y2)))
         if box[2] - box[0] > 20 and box[3] - box[1] > 10:
             ausschnitt = original.crop(box)
-            faktor = max(1.0, min(3.0, 48 / max(h, 1)))
+            faktor = max(1.0, min(3.0, 48 / max(h, 1)))   # h ist schon in Original-Pixeln
             if faktor > 1.05:
                 ausschnitt = ausschnitt.resize((int(ausschnitt.width * faktor), int(ausschnitt.height * faktor)),
                                                Image.LANCZOS)
@@ -1092,7 +1199,6 @@ def aehnlich(a, b):
     return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio()
 
 
-SCHRIFT_ARTEN = {"auto": "Schrift: auto", "hell": "Schrift: hell", "dunkel": "Schrift: dunkel"}
 
 
 def bild_vorbereiten(img, schrift="auto"):
@@ -1236,11 +1342,16 @@ class Uebersetzer:
         self.fehler = None
         self.lock = threading.Lock()
         self._gestartet = False
+        self._naechster_versuch = 0   # nach einem Fehlschlag erst nach 10 Minuten wieder versuchen
 
-    def vorbereiten(self):
-        if self._gestartet:
+    def vorbereiten(self, sofort=False):
+        """sofort=True: der Nutzer hat die Übersetzung gerade selbst eingeschaltet -> gleich versuchen."""
+        if self._gestartet or self.bereit:
+            return
+        if not sofort and time.time() < self._naechster_versuch:
             return
         self._gestartet = True
+        self.fehler = None
         threading.Thread(target=self._laden, daemon=True).start()
 
     def _modell_pfad(self):
@@ -1267,16 +1378,21 @@ class Uebersetzer:
         eintrag = next(e for e in index if e.get("from_code") == "en" and e.get("to_code") == "de")
         os.makedirs(MODELL_ORDNER, exist_ok=True)
         ziel = os.path.join(MODELL_ORDNER, "en_de.argosmodel")
+        teil = ziel + ".teil"   # erst unter anderem Namen laden, nur ganz fertig umbenennen
         letzter = None
         for link in eintrag.get("links", []):
             try:
                 log("Lade Übersetzungsmodell:", link)
-                with holen(link, 120) as r, open(ziel, "wb") as f:
+                with holen(link, 120) as r, open(teil, "wb") as f:
                     while True:
                         stueck = r.read(1 << 20)
                         if not stueck:
                             break
                         f.write(stueck)
+                with zipfile.ZipFile(teil) as probe:   # vollständig und lesbar?
+                    if probe.testzip() is not None:
+                        raise RuntimeError("Modell-Datei beschädigt")
+                os.replace(teil, ziel)
                 break
             except Exception as e:
                 letzter = e
@@ -1323,17 +1439,49 @@ class Uebersetzer:
             self.bereit = True
             log("Übersetzung bereit:", pfad)
             self.melden("hinweis", "")
-            # Probelauf
-            log("Übersetzung Test:", self.uebersetzen("Hello, how are you?"))
         except Exception as e:
             self.fehler = str(e)
-            self._gestartet = False  # beim nächsten Einschalten erneut versuchen
+            self._gestartet = False
+            self._naechster_versuch = time.time() + 600   # nicht bei jedem Satz neu versuchen
             log("Übersetzung nicht verfügbar:", traceback.format_exc())
             self.melden("hinweis", "Übersetzung nicht verfügbar – es wird auf Englisch vorgelesen.")
+            return
+        try:   # Probelauf – ein Fehler hier heißt nicht, dass die Übersetzung nicht geht
+            log("Übersetzung Test:", self.uebersetzen("Hello, how are you?"))
+        except Exception as e:
+            log("Übersetzung Probelauf fehlgeschlagen:", e)
 
     def uebersetzen(self, text):
         if not self.bereit or not text.strip():
             return None
+        kurz = re.sub(r"[^\w ]", "", text).strip().lower()
+        if kurz in KNOPFWOERTER:            # Knopf-Wort allein: feste Übersetzung
+            return KNOPFWOERTER[kurz]
+        # Pronomen ("they/them") und GROSSE Schild-Wörter ("STAFF") nicht durch das Modell schicken
+        muster = re.compile(PRONOMEN_GRUPPE.pattern + r"|\b(?:%s)\b" % "|".join(
+            w.upper() for w in KNOPFWOERTER if " " not in w), re.I)
+        teile, pos = [], 0
+        for m in muster.finditer(text):
+            w = m.group(0)
+            if not PRONOMEN_GRUPPE.fullmatch(w) and not w.isupper():
+                continue   # klein geschriebenes Wort mitten im Satz: normal übersetzen
+            teile.append(("t", text[pos:m.start()]))
+            teile.append(("f", w if PRONOMEN_GRUPPE.fullmatch(w) else KNOPFWOERTER[w.lower()]))
+            pos = m.end()
+        teile.append(("t", text[pos:]))
+        if len(teile) > 1:
+            aus = []
+            for art, t in teile:
+                if art == "f":
+                    aus.append(t)
+                elif re.search(r"[A-Za-z]{2,}", t):
+                    aus.append(self._modell(t) or t)
+                elif t.strip():
+                    aus.append(t.strip())
+            return re.sub(r"\s{2,}", " ", " ".join(aus)).strip()
+        return self._modell(text)
+
+    def _modell(self, text):
         saetze = [x for x in re.split(r"(?<=[.!?…])\s+", text.strip()) if x]
         with self.lock:
             stuecke = [self.sp.encode(x, out_type=str) for x in saetze]
@@ -1535,7 +1683,8 @@ class Leser(threading.Thread):
         self.sprecher = sprecher
         self.melden = melden
         self.pause = False
-        self.puls = time.time() + 60   # Zeit für den Start (Modell laden) einplanen
+        self.puls = time.time() + 400  # Start der Texterkennung: bis 180 s Grafikkarte + 180 s Prozessor
+        self.aufgegeben = False        # Texterkennung ging gar nicht -> Wächter nicht mehr neu starten lassen
         self.zuruecksetzen = threading.Event()
         self.letzter = ""
         self.gemerkt = []
@@ -1552,8 +1701,10 @@ class Leser(threading.Thread):
             self.melden("motor", ocr.name + (" · " + geraet_name(ocr.geraet) if hasattr(ocr, "geraet") else ""))
         except Exception as e:
             log("Texterkennung fehlt:", e)
+            self.aufgegeben = True
             self.melden("fehler", "Texterkennung nicht verfügbar. Bitte über 'Lesehelfer_starten.bat' starten.")
             return
+        self.puls = time.time()
         schwarz, letzte_vorschau = 0, 0
         self.gruppe = None
         if fehlersuche("diagnose"):
@@ -1636,7 +1787,7 @@ class Leser(threading.Thread):
                     log(f"Puls: OCR-Aufrufe={getattr(ocr, 'aufrufe', '?')} Zeilen={getattr(ocr, 'letzte_anzahl', '?')} "
                         f"Status={getattr(ocr, 'letzter_status', '?')} Bild={img.size} "
                         f"max={max(hi for _, hi in img.getextrema())}")
-                    log(f"Puls: erkannt={text[:80]!r} | Gruppe={'-' if not g else repr(g['bester'][:60])} "
+                    log(f"Puls: erkannt={lt(text, 80)!r} | Gruppe={'-' if not g else repr(lt(g['bester'], 60))} "
                         f"gesehen={g and g['gesehen']} stabil={g and g['stabil']} gesprochen={bool(g and g['gesprochen'])}")
                 gueltig = len(text) >= MIN_ZEICHEN and echte_woerter(text) >= MIN_WOERTER
                 self._verarbeiten(text if gueltig else "")
@@ -1716,13 +1867,13 @@ class Leser(threading.Thread):
             log("Übersetzen fehlgeschlagen:", e)
             de = None
         if de:
-            log("Übersetzt:", text, "->", de)
+            log("Übersetzt:", lt(text), "->", lt(de))
             return de, "de"
         return text, "en"
 
     def _vorlesen(self, text, merken=True):
         if not merken:
-            log("Vorlesen (Rest):", text)
+            log("Vorlesen (Rest):", lt(text))
             ausgabe, sprache = self._ausgabe(text)
             self.sprecher.sagen(ausgabe, unterbrechen=False, sprache=sprache)
             self.melden("gesprochen", self.gruppe["bester"] if self.gruppe else text)
@@ -1734,7 +1885,7 @@ class Leser(threading.Thread):
         if any(aehnlich(text, t) >= 0.75 for t, _ in self.gemerkt):
             return
         self.gemerkt.append((text, jetzt))
-        log("Vorlesen:", text)
+        log("Vorlesen:", lt(text))
         ausgabe, sprache = self._ausgabe(text)
         self.letzter = ausgabe
         self.sprecher.sagen(ausgabe, unterbrechen=bool(self.einst["unterbrechen"]), sprache=sprache)
@@ -2012,8 +2163,14 @@ class DesktopLeser:
                     except Exception:
                         init = False
                 if auto:
-                    text, rechteck = self._aus_programm(auto, x, y)
-                    quelle = "Programm"
+                    try:
+                        text, rechteck = self._aus_programm(auto, x, y)
+                        quelle = "Programm"
+                    except Exception as e:
+                        # Manche Programme (z. B. Pico Connect, mit Administrator-Rechten) verweigern
+                        # den Zugriff -> dann einfach per Texterkennung vom Bild lesen
+                        log("Programm gibt keinen Text heraus, nehme Texterkennung:", str(e)[:80])
+                        text, rechteck = "", None
                 if not text and not automatisch_ohne_ocr(x, y, automatisch):
                     text, rechteck = self._aus_bild(x, y)
                     quelle = "Texterkennung"
@@ -2029,7 +2186,7 @@ class DesktopLeser:
             if text and sprache == "en" and quelle == "Texterkennung":
                 text = englisch_ausbessern(text, woerterbuch("en"))
             if text:
-                log(f"Desktop ({quelle}, {'auto' if automatisch else 'Taste'}, {sprache}):", text[:120])
+                log(f"Desktop ({quelle}, {'auto' if automatisch else 'Taste'}, {sprache}):", lt(text, 120))
             if text and sprache == "en" and self.einst["desktop"].get("uebersetzen", True):
                 u = self.leser.uebersetzer
                 u.vorbereiten()
@@ -2044,7 +2201,7 @@ class DesktopLeser:
                     log("Übersetzen fehlgeschlagen:", e)
                     de = None
                 if de:
-                    log("Übersetzt:", de[:120])
+                    log("Übersetzt:", lt(de, 120))
                     text, sprache = de, "de"
             self.melden("desktop_text", (text, rechteck, automatisch, sprache))
 
@@ -2188,6 +2345,9 @@ class DesktopLeser:
 # ================================================================ VR: Text in der Blickmitte
 VR_FENSTER_WOERTER = ("vr view", "vr-ansicht", "vr ansicht", "headset window", "oculus mirror", "mirror")
 VR_BEREICHE = {"klein": (0.35, 0.28), "mittel": (0.5, 0.4), "gross": (0.7, 0.55)}   # Anteil Breite/Höhe
+# Nur noch eine Größe: "mittel" und "groß" waren größer als das Bild in der VR-Ansicht
+# (der Rahmen war dort nur zum Teil zu sehen) -> es wurde nichts mehr gefunden.
+VR_BEREICH = "klein"
 VR_KNOPF_NAMEN = {1: "Menü-Taste (B/Y)", 2: "Griff-Taste", 7: "A/X-Taste", 32: "Stick drücken",
                   33: "Abzug (Trigger)", 0: "System-Taste"}
 
@@ -2308,6 +2468,44 @@ PRONOMEN = {"he": "er", "him": "ihm", "his": "sein", "she": "sie", "her": "ihr",
             "all": "alle", "xe": "xe", "xem": "xem", "ask": "fragen"}
 
 
+PRONOMEN_WOERTER = ("he|him|his|she|her|hers|they|them|their|theirs|it|its|any|all|xe|xem|"
+                    "ze|hir|zir|fae|faer|ask")
+PRONOMEN_GRUPPE = re.compile(r"\b(?:%s)(?:\s*/\s*(?:%s)){1,3}\b" % (PRONOMEN_WOERTER, PRONOMEN_WOERTER), re.I)
+
+# Wörter, die in Spielen oft allein auf Knöpfen/Schildern stehen und von der Übersetzung
+# falsch übersetzt werden ("Leave" -> "Urlaub"). Gilt nur, wenn das Wort ALLEIN steht
+# (ganzer Text) oder als GROSS geschriebenes Schild ("STAFF").
+KNOPFWOERTER = {
+    "leave": "Verlassen", "staff": "Team", "back": "Zurück", "exit": "Beenden", "quit": "Beenden",
+    "continue": "Weiter", "next": "Weiter", "cancel": "Abbrechen", "confirm": "Bestätigen",
+    "accept": "Annehmen", "decline": "Ablehnen", "close": "Schließen", "settings": "Einstellungen",
+    "options": "Optionen", "play": "Spielen", "resume": "Fortsetzen", "save": "Speichern",
+    "load": "Laden", "yes": "Ja", "no": "Nein", "buy": "Kaufen", "sell": "Verkaufen",
+    "equip": "Ausrüsten", "inventory": "Inventar", "map": "Karte", "shop": "Laden",
+    "join": "Beitreten", "invite": "Einladen", "friends": "Freunde", "mute": "Stummschalten",
+    "respawn": "Wiederbeleben", "skip": "Überspringen", "menu": "Menü", "help": "Hilfe",
+    "talk": "Sprechen", "trade": "Handeln", "loading": "Lädt", "ready": "Bereit",
+    "new game": "Neues Spiel", "main menu": "Hauptmenü", "try again": "Nochmal versuchen",
+}
+
+
+def pronomen_aufraeumen(text):
+    """Pronomen-Angaben ("he/him", "they/them") bleiben englisch, werden aber repariert und nur
+    einmal gelesen: "It hey/them they/them" -> "they/them" (OCR liest "They" als "It hey")."""
+    text = re.sub(r"\b[Il]?[Tt]\s?hey(?=\s*/)", "they", text)
+    gesehen, teile, pos = set(), [], 0
+    for m in PRONOMEN_GRUPPE.finditer(text):
+        schluessel = re.sub(r"\s+", "", m.group(0).lower())
+        teile.append(text[pos:m.start()])
+        if schluessel not in gesehen:
+            gesehen.add(schluessel)
+            teile.append(m.group(0))
+        pos = m.end()
+    teile.append(text[pos:])
+    text = re.sub(r"\s{2,}", " ", "".join(teile)).strip()
+    return re.sub(r"\bPronouns?\s*:", "Pronomen:", text, flags=re.I)
+
+
 def pronomen_deutsch(text):
     """Pronomen-Angaben wie "he/him" oder "she/her" direkt übertragen (die Übersetzung macht daraus Unsinn)."""
     def ersetzen(m):
@@ -2417,13 +2615,15 @@ def ist_eigener_titel(t):
 VR_APP_KEY = "ps2vorleser.vorleser"
 VR_ORDNER = os.path.join(DATEN, "vr")
 VR_AKTION = "/actions/vorleser/in/vorlesen"
+VR_GREIFEN = "/actions/vorleser/in/tafel_greifen"
 
 
 def _vr_dateien_schreiben():
     """Aktions-Datei, Standard-Belegungen und App-Beschreibung für SteamVR anlegen."""
     os.makedirs(VR_ORDNER, exist_ok=True)
     aktionen = {
-        "actions": [{"name": VR_AKTION, "type": "boolean", "requirement": "optional"}],
+        "actions": [{"name": VR_AKTION, "type": "boolean", "requirement": "optional"},
+                    {"name": VR_GREIFEN, "type": "boolean", "requirement": "optional"}],
         "action_sets": [{"name": "/actions/vorleser", "usage": "leftright"}],
         "default_bindings": [
             {"controller_type": "oculus_touch", "binding_url": "belegung_oculus_touch.json"},
@@ -2431,20 +2631,26 @@ def _vr_dateien_schreiben():
         ],
         "localization": [
             {"language_tag": "de_DE", "/actions/vorleser": "Lesehelfer",
-             VR_AKTION: "Text in der Blickmitte vorlesen"},
+             VR_AKTION: "Text in der Blickmitte vorlesen", VR_GREIFEN: "Texttafel greifen"},
             {"language_tag": "en_US", "/actions/vorleser": "Lesehelfer",
-             VR_AKTION: "Read text in the middle of view"},
+             VR_AKTION: "Read text in the middle of view", VR_GREIFEN: "Grab text panel"},
         ],
     }
 
     def belegung(typ, stick):
+        if typ == "knuckles":
+            griff = [{"path": f"/user/hand/{h}/input/grip", "mode": "grab",
+                      "inputs": {"grab": {"output": VR_GREIFEN}}} for h in ("left", "right")]
+        else:
+            griff = [{"path": f"/user/hand/{h}/input/grip", "mode": "button",
+                      "inputs": {"click": {"output": VR_GREIFEN}}} for h in ("left", "right")]
         return {"action_manifest_version": 0, "alias_info": {}, "category": "steamvr_input",
-                "controller_type": typ, "description": "Rechten Stick drücken = vorlesen",
+                "controller_type": typ, "description": "Rechten Stick drücken = vorlesen, Griff = Tafel greifen",
                 "name": "Lesehelfer Standard", "options": {}, "simulated_actions": [],
                 "bindings": {"/actions/vorleser": {
                     "chords": [], "haptics": [], "poses": [], "skeleton": [],
                     "sources": [{"path": f"/user/hand/right/input/{stick}", "mode": "joystick",
-                                 "inputs": {"click": {"output": VR_AKTION}}}]}}}
+                                 "inputs": {"click": {"output": VR_AKTION}}}] + griff}}}
     python = sys.executable
     if python.lower().endswith("python.exe"):
         python = python[:-len("python.exe")] + "pythonw.exe"
@@ -2475,8 +2681,265 @@ class VRController(threading.Thread):
         self.melden = melden
         self.aktiv = False           # nur im VR-Modus mit SteamVR verbinden
         self.belegung_oeffnen = False
+        self.tafel_auftrag = None    # (text,) zum Einblenden, ("",) zum Ausblenden
+        self._tafel = None
+        self._tafel_nr = 0
+        self._tafel_bis = 0
+        self._tafel_sichtbar = False
         self.status = None
         self.start()
+
+    def tafel_zeigen(self, text):
+        """Von der Oberfläche aus: Text in der Brille einblenden (leer = ausblenden)."""
+        self.tafel_auftrag = (text or "",)
+
+    def _tafel_anlegen(self, ovr):
+        self._tafel = None
+        self._tafel_sichtbar = False
+        self._tafel_ort = None        # (schluessel, gerät) der gerade gezeigten Tafel
+        self._greif = None            # (hand, gerät, Tafel relativ zum greifenden Controller)
+        self._griff_vorher = {"links": False, "rechts": False}
+        self._tafel_text = ""
+        try:
+            self._ov = ovr.VROverlay()
+            self._tafel = self._ov.createOverlay("lesehelfer.tafel", "Lesehelfer Text")
+            log("VR-Texttafel bereit")
+        except Exception as e:
+            log("VR-Texttafel nicht möglich:", e)
+        self._ziel = None
+        self._ziel_bereich = None
+        try:
+            if self._tafel is None:
+                self._ov = ovr.VROverlay()
+            self._ziel = self._ov.createOverlay("lesehelfer.ziel", "Lesehelfer Zielrahmen")
+        except Exception as e:
+            log("VR-Zielrahmen nicht möglich:", e)
+
+    def _ziel_zeigen(self, ovr, system, an):
+        """Grüner Rahmen um den Lesebereich, solange die Lese-Taste gehalten wird."""
+        if self._ziel is None:
+            return
+        try:
+            if not an:
+                self._ov.hideOverlay(self._ziel)
+                return
+            bereich = VR_BEREICH
+            if self._ziel_bereich != bereich:   # Bild und Lage nur neu machen, wenn nötig
+                import numpy as np
+                bw, bh = VR_BEREICHE.get(bereich, VR_BEREICHE["mittel"])
+                links, rechts, oben, unten = system.getProjectionRaw(ovr.Eye_Left)
+                tw, th = abs(rechts - links), abs(unten - oben)
+                cx, cy = (links + rechts) / 2, (oben + unten) / 2
+                auge = m34_zu_np(system.getEyeToHeadTransform(ovr.Eye_Left))
+                abstand = 1.5
+                breite_m = bw * tw * abstand
+                verh = (bh * th) / max(1e-6, bw * tw)
+                px = 800
+                pfad = os.path.join(VR_ORDNER, "zielrahmen.png")
+                zielrahmen_bild(px, max(60, int(px * verh))).save(pfad)
+                self._ov.setOverlayFromFile(self._ziel, pfad)
+                self._ov.setOverlayWidthInMeters(self._ziel, breite_m)
+                lage = np.eye(4)
+                lage[:3, 3] = [auge[0, 3] + cx * abstand, auge[1, 3] - cy * abstand, -abstand]
+                self._ov.setOverlayTransformTrackedDeviceRelative(self._ziel, ovr.k_unTrackedDeviceIndex_Hmd,
+                                                                  np_zu_m34(ovr, lage))
+                self._ziel_bereich = bereich
+            self._ov.showOverlay(self._ziel)
+        except Exception as e:
+            log("VR-Zielrahmen:", e)
+
+    def _hand_geraet(self, ovr, system, hand):
+        rolle = ovr.TrackedControllerRole_LeftHand if hand == "links" else ovr.TrackedControllerRole_RightHand
+        return system.getTrackedDeviceIndexForControllerRole(rolle)
+
+    def _tafel_ziel(self, ovr, system):
+        """Wo soll die Tafel hin? -> (schluessel, gerät, breite) oder None."""
+        v = self.einst["vr"]
+        wo = v.get("tafel", "blick")
+        if wo == "aus":
+            return None
+        if wo == "hand":
+            wahl = v.get("tafel_hand", "rechts")
+            if wahl == "auto":   # andere Hand als die, mit der vorgelesen wurde
+                wahl = "rechts" if getattr(self, "_lese_hand", "rechts") == "links" else "links"
+            for hand in (wahl, "rechts" if wahl == "links" else "links"):
+                geraet = self._hand_geraet(ovr, system, hand)
+                if geraet != ovr.k_unTrackedDeviceIndexInvalid:
+                    return "hand_" + hand, geraet, 0.24
+        return "blick", ovr.k_unTrackedDeviceIndex_Hmd, 0.6
+
+    def _tafel_relativ(self, schluessel):
+        import numpy as np
+        gespeichert = (self.einst["vr"].get("tafel_lagen") or {}).get(schluessel)
+        if gespeichert:
+            try:
+                a = np.eye(4)
+                a[:3, :] = np.array(gespeichert, dtype=float).reshape(3, 4)
+                return a
+            except Exception:
+                pass
+        return tafel_standard("hand" if schluessel.startswith("hand") else "blick")
+
+    def _tafel_setzen(self, ovr, system, text):
+        ziel = self._tafel_ziel(ovr, system)
+        if ziel is None:
+            return False
+        schluessel, geraet, breite = ziel
+        bild = tafel_bild(text)
+        self._tafel_nr ^= 1
+        pfad = os.path.join(VR_ORDNER, f"tafel_{self._tafel_nr}.png")
+        bild.save(pfad)
+        self._tafel_verh = bild.size[1] / bild.size[0]
+        self._tafel_breite = breite
+        self._ov.setOverlayFromFile(self._tafel, pfad)
+        self._ov.setOverlayWidthInMeters(self._tafel, breite)
+        self._tafel_rel = self._tafel_relativ(schluessel)
+        self._ov.setOverlayTransformTrackedDeviceRelative(self._tafel, geraet, np_zu_m34(ovr, self._tafel_rel))
+        self._ov.showOverlay(self._tafel)
+        self._tafel_ort = (schluessel, geraet)
+        self._tafel_sichtbar = True
+        self._tafel_text = text
+        return True
+
+    def _tafel_pflegen(self, ovr, system, eingabe=None):
+        if self._tafel is None:
+            return
+        auftrag, self.tafel_auftrag = self.tafel_auftrag, None
+        v = self.einst["vr"]
+        wo = v.get("tafel", "blick")
+        immer = wo == "hand" and v.get("tafel_immer", False)
+        jetzt = time.time()
+        try:
+            if auftrag is not None and auftrag[0] and wo != "aus":
+                if self._tafel_setzen(ovr, system, auftrag[0]):
+                    self._tafel_bis = jetzt + min(15.0, 4.0 + len(auftrag[0]) / 15)
+            elif auftrag is not None and not auftrag[0]:
+                self._tafel_bis = 0
+            elif immer and not self._tafel_sichtbar and not self._greif and not getattr(self, "_gehalten", False):
+                self._tafel_setzen(ovr, system, self._tafel_text or "Bereit.")
+            if eingabe is not None and self._tafel_sichtbar:
+                self._tafel_greifen(ovr, system, eingabe)
+        except Exception as e:
+            log("VR-Texttafel:", e)
+        if self._greif:
+            self._tafel_bis = max(self._tafel_bis, jetzt + 3)
+        if self._tafel_sichtbar and (wo == "aus" or (not immer and jetzt > self._tafel_bis)):
+            try:
+                self._ov.hideOverlay(self._tafel)
+            except Exception:
+                pass
+            self._tafel_sichtbar = False
+            self._greif = None
+
+    def _tafel_greifen(self, ovr, system, eingabe):
+        """Tafel mit der Griff-Taste greifen und verschieben (nur ganz nah an der Tafel)."""
+        import numpy as np
+        if not getattr(self, "_a_greifen", None) or not self._tafel_ort:
+            return
+        posen = system.getDeviceToAbsoluteTrackingPose(ovr.TrackingUniverseStanding, 0, ovr.k_unMaxTrackedDeviceCount)
+
+        def lage(geraet):
+            if geraet == ovr.k_unTrackedDeviceIndexInvalid or not posen[geraet].bPoseIsValid:
+                return None
+            return m34_zu_np(posen[geraet].mDeviceToAbsoluteTracking)
+
+        schluessel, eltern = self._tafel_ort
+        P = lage(eltern)
+        if P is None:
+            return
+        gedrueckt = {}
+        for hand in ("links", "rechts"):
+            d = eingabe.getDigitalActionData(self._a_greifen, self._quellen[hand])
+            gedrueckt[hand] = bool(d.bActive and d.bState)
+        if self._greif:
+            hand, geraet, G = self._greif
+            C = lage(geraet)
+            if gedrueckt[hand] and C is not None:
+                self._tafel_rel = np.linalg.inv(P) @ (C @ G)
+                self._ov.setOverlayTransformTrackedDeviceRelative(self._tafel, eltern,
+                                                                  np_zu_m34(ovr, self._tafel_rel))
+            else:
+                self._greif = None
+                self.melden("vr_tafel_lage", (schluessel, self._tafel_rel[:3, :].round(4).tolist()))
+                log("VR-Texttafel verschoben:", schluessel)
+        else:
+            W = P @ self._tafel_rel
+            for hand in ("links", "rechts"):
+                neu = gedrueckt[hand] and not self._griff_vorher[hand]
+                geraet = self._hand_geraet(ovr, system, hand)
+                if not neu or geraet == eltern:
+                    continue
+                C = lage(geraet)
+                if C is None:
+                    continue
+                punkt = np.linalg.inv(W) @ C[:, 3]
+                halb_b, halb_h = self._tafel_breite / 2, self._tafel_breite * self._tafel_verh / 2
+                dx = max(0.0, abs(punkt[0]) - halb_b)
+                dy = max(0.0, abs(punkt[1]) - halb_h)
+                if (dx * dx + dy * dy + punkt[2] * punkt[2]) ** 0.5 < 0.12:
+                    self._greif = (hand, geraet, np.linalg.inv(C) @ W)
+                    log("VR-Texttafel gegriffen mit", hand)
+                    break
+        self._griff_vorher = gedrueckt
+
+    def steamvr_bild(self):
+        """Bild von dem, was in der Brille zu sehen ist, direkt bei SteamVR anfordern
+        (Bildschirmfoto der Spielszene, linkes Auge). Für Brillen, bei denen die VR-Ansicht
+        am PC schwarz bleibt (z. B. Pico 4 mit Pico Connect). Eigene Einblendungen sind darauf
+        nicht zu sehen. Die Bilddateien werden gleich wieder gelöscht (landen nicht bei Steam)."""
+        v = getattr(self, "_verb", None)
+        if not v:
+            return None
+        ovr = v[0]
+        import tempfile
+        self._bild_nr = getattr(self, "_bild_nr", 0) + 1
+        basis = os.path.join(tempfile.gettempdir(), f"lesehelfer_vr_{os.getpid()}_{self._bild_nr}")
+        vorschau, vr_datei = basis + "_vorschau", basis + "_vr"
+        start = time.time()
+        try:
+            sc = ovr.VRScreenshots()
+            griff = sc.takeStereoScreenshot(vorschau, vr_datei)
+        except Exception as e:
+            log("SteamVR-Bild nicht möglich:", repr(e))
+            return None
+        datei = vorschau + ".png"
+        img, groesse, echt = None, -1, None
+        while time.time() - start < 5:
+            time.sleep(0.1)
+            if echt is None:   # wohin SteamVR das Bild wirklich schreibt
+                try:
+                    echt = sc.getScreenshotPropertyFilename(griff, ovr.VRScreenshotPropertyFilenames_Preview)
+                    if echt and echt != datei:
+                        datei = echt
+                except Exception:
+                    echt = ""
+            if os.path.isfile(datei):
+                g = os.path.getsize(datei)
+                if g > 0 and g == groesse:
+                    try:
+                        with Image.open(datei) as b:
+                            img = b.convert("RGB")
+                        break
+                    except Exception:
+                        pass
+                groesse = g
+        for pf in {datei, vorschau + ".png", vr_datei + ".png"}:
+            try:
+                os.remove(pf)
+            except Exception:
+                pass
+        if img is None:
+            log(f"SteamVR-Bild nicht gekommen ({time.time() - start:.1f} s)")
+            return None
+        log(f"VR-Bild direkt von SteamVR ({time.time() - start:.1f} s)")
+        if fehlersuche("vr"):
+            try:
+                k = img.copy()
+                k.thumbnail((1400, 1400))
+                k.save(os.path.join(PROTOKOLL, "vr_steamvr_bild.png"))
+            except Exception:
+                pass
+        return img
 
     def _status(self, s):
         if s != self.status:
@@ -2500,8 +2963,16 @@ class VRController(threading.Thread):
         eingabe.setActionManifestPath(os.path.join(VR_ORDNER, "aktionen.json"))
         satz = eingabe.getActionSetHandle("/actions/vorleser")
         aktion = eingabe.getActionHandle(VR_AKTION)
+        try:
+            self._a_greifen = eingabe.getActionHandle(VR_GREIFEN)
+            self._quellen = {"links": eingabe.getInputSourceHandle("/user/hand/left"),
+                             "rechts": eingabe.getInputSourceHandle("/user/hand/right")}
+        except Exception as e:
+            log("Greifen nicht verfügbar:", e)
+            self._a_greifen = None
         saetze = (ovr.VRActiveActionSet_t * 1)()
         saetze[0].ulActionSet = satz
+        self._tafel_anlegen(ovr)
         log("SteamVR verbunden (Overlay mit eigener Taste)")
         return system, eingabe, satz, aktion, saetze
 
@@ -2529,6 +3000,7 @@ class VRController(threading.Thread):
             if verbindung is None:
                 try:
                     verbindung = self._verbinden(ovr)
+                    self._verb = (ovr, verbindung[0])
                     vorher = False
                     self._status("verbunden")
                 except Exception as e:
@@ -2565,9 +3037,31 @@ class VRController(threading.Thread):
                 gedrueckt = bool(daten.bActive and daten.bState)
                 if gedrueckt and not vorher and time.time() - getattr(self, "_zuletzt", 0) > 0.4:
                     self._zuletzt = time.time()   # Prellen des Sticks abfangen
+                    try:   # mit welcher Hand? (für "Automatisch" an der Hand)
+                        for hand, quelle in getattr(self, "_quellen", {}).items():
+                            d = eingabe.getDigitalActionData(aktion, quelle)
+                            if d.bActive and d.bState:
+                                self._lese_hand = hand
+                    except Exception:
+                        pass
                     log("VR-Controller-Taste gedrückt")
-                    self.melden("befehl", "vr")
+                    self._gehalten = True
+                    self._tafel_bis = 0   # eigene Tafel weg, damit sie nicht mitgelesen wird
+                    if self._tafel is not None and self._tafel_sichtbar:
+                        try:
+                            self._ov.hideOverlay(self._tafel)
+                        except Exception:
+                            pass
+                        self._tafel_sichtbar = False
+                    if self.einst["modus"] == "vr":
+                        self._ziel_zeigen(ovr, system, True)
+                    self.melden("vr_druck", None)
+                elif not gedrueckt and vorher and getattr(self, "_gehalten", False):
+                    self._gehalten = False      # Loslassen = jetzt vorlesen
+                    self._ziel_zeigen(ovr, system, False)
+                    self.melden("vr_los", None)
                 vorher = gedrueckt
+                self._tafel_pflegen(ovr, system, eingabe)
                 time.sleep(0.02)
             except Exception as e:
                 log("SteamVR-Verbindung getrennt:", e)
@@ -2576,8 +3070,167 @@ class VRController(threading.Thread):
                 except Exception:
                     pass
                 verbindung = None
+                self._verb = None
                 self._status("kein_steamvr")
                 time.sleep(3)
+
+
+TAFEL_NAMEN = {"blick": "Im Blickfeld", "hand": "An der Hand", "aus": "Aus"}
+
+
+def tafel_bild(text, kopf="Lesehelfer liest vor"):
+    """Bild der Texttafel für die VR-Brille: dunkle, abgerundete Fläche mit großem Text."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    def schrift_laden(groesse, fett=False):
+        for name in (("segoeuib.ttf", "arialbd.ttf") if fett else ("segoeui.ttf", "arial.ttf")):
+            try:
+                return ImageFont.truetype(name, groesse)
+            except Exception:
+                pass
+        try:
+            return ImageFont.load_default(size=groesse)
+        except Exception:
+            return ImageFont.load_default()
+
+    breite, rand = 1000, 44
+    f_text, f_kopf = schrift_laden(46, True), schrift_laden(28)
+    messen = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    zeilen, zeile = [], ""
+    for wort in (text or "").split():
+        probe = (zeile + " " + wort).strip()
+        if messen.textlength(probe, font=f_text) <= breite - 2 * rand or not zeile:
+            zeile = probe
+        else:
+            zeilen.append(zeile)
+            zeile = wort
+    if zeile:
+        zeilen.append(zeile)
+    if len(zeilen) > 7:
+        zeilen = zeilen[:7]
+        zeilen[-1] = zeilen[-1].rstrip(" .,") + " …"
+    zh = 60
+    hoehe = rand + 40 + 16 + len(zeilen) * zh + rand
+    bild = Image.new("RGBA", (breite, hoehe), (0, 0, 0, 0))
+    d = ImageDraw.Draw(bild)
+    d.rounded_rectangle((0, 0, breite - 1, hoehe - 1), radius=36, fill=(22, 24, 30, 230),
+                        outline=(70, 75, 88, 255), width=2)
+    d.ellipse((rand, rand + 8, rand + 22, rand + 30), fill=(61, 220, 132, 255))
+    d.text((rand + 36, rand), kopf, font=f_kopf, fill=(170, 176, 190, 255))
+    y = rand + 40 + 16
+    for z in zeilen:
+        d.text((rand, y), z, font=f_text, fill=(240, 242, 246, 255))
+        y += zh
+    return bild
+
+
+def zielrahmen_bild(breite, hoehe):
+    """Durchsichtiges Bild mit grünem Rahmen (Lesebereich in VR)."""
+    from PIL import Image, ImageDraw
+    bild = Image.new("RGBA", (breite, hoehe), (0, 0, 0, 0))
+    d = ImageDraw.Draw(bild)
+    d.rounded_rectangle((3, 3, breite - 4, hoehe - 4), radius=18, outline=(61, 220, 132, 200), width=5)
+    ecke = max(20, min(breite, hoehe) // 8)   # kräftigere Ecken, damit man den Rahmen gut sieht
+    for x, y, sx, sy in ((3, 3, 1, 1), (breite - 4, 3, -1, 1), (3, hoehe - 4, 1, -1), (breite - 4, hoehe - 4, -1, -1)):
+        d.line((x, y, x + sx * ecke, y), fill=(61, 220, 132, 255), width=10)
+        d.line((x, y, x, y + sy * ecke), fill=(61, 220, 132, 255), width=10)
+    m = (breite // 2, hoehe // 2)
+    d.ellipse((m[0] - 6, m[1] - 6, m[0] + 6, m[1] + 6), outline=(61, 220, 132, 160), width=3)
+    return bild
+
+
+def tafel_standard(wo):
+    """Grundlage der Tafel (4x4, relativ zu Kopf oder Controller): im Blickfeld etwas unter der
+    Mitte, an der Hand wie eine Uhr über dem Controller."""
+    import math
+    import numpy as np
+    if wo == "hand":
+        winkel, verschiebung = math.radians(-60), (0.0, 0.07, 0.03)
+    else:
+        winkel, verschiebung = math.radians(-12), (0.0, -0.28, -1.1)
+    c, s = math.cos(winkel), math.sin(winkel)
+    return np.array([[1, 0, 0, verschiebung[0]], [0, c, -s, verschiebung[1]],
+                     [0, s, c, verschiebung[2]], [0, 0, 0, 1]], dtype=float)
+
+
+def m34_zu_np(m):
+    import numpy as np
+    a = np.eye(4)
+    for i in range(3):
+        for j in range(4):
+            a[i][j] = m.m[i][j]
+    return a
+
+
+def np_zu_m34(ovr, a):
+    m = ovr.HmdMatrix34_t()
+    for i in range(3):
+        for j in range(4):
+            m.m[i][j] = float(a[i][j])
+    return m
+
+
+def doppeltes_entfernen(text):
+    """'Sprung geste Sprung geste' -> 'Sprung geste' (gleicher Text zweimal erkannt)."""
+    w = text.split()
+    for n in range(len(w) // 2, 0, -1):
+        if (len(w) >= 2 * n and len(" ".join(w[:n])) >= 6
+                and [x.lower() for x in w[:n]] == [x.lower() for x in w[n:2 * n]]):
+            return " ".join(w[:n] + w[2 * n:])
+    return text
+
+
+def gruenen_rahmen_finden(img):
+    """Sucht den grünen Zielrahmen im Bild der VR-Ansicht.
+    -> (links, oben, rechts, unten) als Anteile 0..1 (Innenkante) oder None."""
+    import numpy as np
+    a = np.asarray(img.convert("RGB")).astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    m = (g > 150) & (g - r > 70) & (g - b > 35) & (b > 50)
+    H, W = m.shape
+    if m.sum() < 60:
+        return None
+    # Rahmen = zwei lange senkrechte und zwei lange waagerechte Linien, die zueinander passen.
+    # Abwechselnd eingrenzen, damit grüne Flächen im Spiel nicht stören.
+    oben, unten, links, rechts = 0, H - 1, 0, W - 1
+    for _ in range(3):
+        spalten = m[oben:unten + 1, :].sum(0)
+        ks = np.where(spalten > 0.5 * max(1, unten - oben))[0]
+        if len(ks) < 2:
+            ks = np.where(spalten > 0.5 * spalten.max())[0]
+        if len(ks) < 2:
+            return None
+        links, rechts = int(ks.min()), int(ks.max())
+        zeilen = m[:, links:rechts + 1].sum(1)
+        kz = np.where(zeilen > 0.5 * max(1, rechts - links))[0]
+        if len(kz) < 2:
+            return None
+        oben, unten = int(kz.min()), int(kz.max())
+
+    def laengster_lauf(werte):
+        bester, start, beste_lage = 0, None, None
+        for i, v in enumerate(list(werte) + [False]):
+            if v and start is None:
+                start = i
+            elif not v and start is not None:
+                if i - start > bester:
+                    bester, beste_lage = i - start, (start, i - 1)
+                start = None
+        return beste_lage
+
+    # Höhe genau an den senkrechten Kanten ablesen (grüne Flächen im Bild verfälschen sonst oben/unten)
+    laeufe = [laengster_lauf(m[:, max(0, x - 2):x + 3].any(1)) for x in (links, rechts)]
+    laeufe = [l for l in laeufe if l and l[1] - l[0] > 0.08 * H]
+    if laeufe:
+        oben, unten = int(np.median([l[0] for l in laeufe])), int(np.median([l[1] for l in laeufe]))
+    if unten - oben < 0.08 * H or rechts - links < 0.08 * W:
+        return None
+    innen = m[oben + (unten - oben) // 4: unten - (unten - oben) // 4, links + (rechts - links) // 4: rechts - (rechts - links) // 4]
+    if innen.size and innen.mean() > 0.3:   # innen voll grün -> das ist eine Fläche, kein Rahmen
+        return None
+    rand = max(2, int(0.01 * min(W, H)))
+    return (round((links + rand) / W, 4), round((oben + rand) / H, 4),
+            round((rechts - rand) / W, 4), round((unten - rand) / H, 4))
 
 
 class VRLeser:
@@ -2589,6 +3242,8 @@ class VRLeser:
         self.melden = melden
         self.q = queue.Queue()
         self.automatik = False         # wird von der Oberfläche gesetzt
+        self.bild_quelle = None        # Ersatz: Bild direkt von SteamVR (wird von der Oberfläche gesetzt)
+        self._ziel_fehlt = False       # Zielrahmen beim letzten Drücken nicht in der VR-Ansicht gefunden
         self.letzter_auto = ("", 0)
         threading.Thread(target=self._arbeiten, daemon=True).start()
         threading.Thread(target=self._automatik, daemon=True).start()
@@ -2597,20 +3252,63 @@ class VRLeser:
         if self.q.qsize() < 2:
             self.q.put(True)
 
-    def _mitte_lesen(self):
-        """-> (text, fehler). fehler: 'fenster' wenn keine VR-Ansicht gefunden."""
+    def ziel_suchen(self):
+        """Solange die Taste gehalten wird, ist der grüne Zielrahmen auch in der VR-Ansicht zu sehen:
+        dort suchen und merken, damit genau im Rahmen gelesen wird."""
+        self._ziel_fehlt = True
+        try:
+            hwnd, _ = vr_fenster_finden(self.einst["vr"].get("fenster", ""))
+            if not hwnd or ctypes.windll.user32.IsIconic(hwnd):
+                return
+            img = fenster_bild(hwnd)
+            if img is None:
+                return
+            box = gruenen_rahmen_finden(img)
+            bereich = VR_BEREICH
+            self._ziel_fehlt = not box
+            if box:
+                if (self.einst["vr"].get("ziel_boxen") or {}).get(bereich) != list(box):
+                    log("VR-Zielrahmen gefunden:", bereich, box)
+                self.melden("vr_ziel_box", (bereich, list(box)))
+            else:
+                log("VR-Zielrahmen in der VR-Ansicht nicht gefunden")
+        except Exception as e:
+            log("VR-Zielrahmen suchen:", e)
+
+    def _mitte_lesen(self, steamvr=True):
+        """-> (text, fehler). fehler: 'fenster' wenn keine VR-Ansicht gefunden.
+        steamvr=True (nur beim Drücken der Taste): Ist die VR-Ansicht schwarz, fehlt sie oder war
+        der Zielrahmen darin nicht zu sehen, wird das Bild direkt bei SteamVR geholt."""
+        fehler, img = None, None
         hwnd, titel = vr_fenster_finden(self.einst["vr"].get("fenster", ""))
         if not hwnd:
-            return "", "fenster"
-        if ctypes.windll.user32.IsIconic(hwnd):
-            return "", "minimiert"
-        img = fenster_bild(hwnd)
+            fehler = "fenster"
+        elif ctypes.windll.user32.IsIconic(hwnd):
+            fehler = "minimiert"
+        else:
+            img = fenster_bild(hwnd)
+            if img is None:
+                fehler = "fenster"
+            elif max(hi for _, hi in img.getextrema()) < 20:
+                fehler, img = "schwarz", None
+        box = (self.einst["vr"].get("ziel_boxen") or {}).get(VR_BEREICH)
+        if steamvr and self.bild_quelle and (img is None or self._ziel_fehlt):
+            ersatz = self.bild_quelle()
+            if ersatz is not None:
+                # Der grüne Rahmen wird für das linke Auge genau in der Bildmitte eingeblendet:
+                # im SteamVR-Bild (linkes Auge) liegt er also mittig mit der Größe aus VR_BEREICHE.
+                img, box, fehler = ersatz, None, None
         if img is None:
-            return "", "fenster"
-        bw, bh = VR_BEREICHE.get(self.einst["vr"].get("bereich", "mittel"), VR_BEREICHE["mittel"])
+            return "", ("fenster" if fehler == "schwarz" else fehler)
+        bereich = VR_BEREICH
+        bw, bh = VR_BEREICHE.get(bereich, VR_BEREICHE["mittel"])
         W, H = img.size
-        b, h = int(W * bw), int(H * bh)
-        x0, y0 = (W - b) // 2, (H - h) // 2
+        if box and len(box) == 4:   # genau dort lesen, wo der grüne Rahmen in der Brille war
+            x0, y0 = int(box[0] * W), int(box[1] * H)
+            b, h = max(20, int((box[2] - box[0]) * W)), max(20, int((box[3] - box[1]) * H))
+        else:
+            b, h = int(W * bw), int(H * bh)
+            x0, y0 = (W - b) // 2, (H - h) // 2
         ausschnitt = img.crop((x0, y0, x0 + b, y0 + h))
         ocr = self.leser.ocr
         if ocr is None:
@@ -2631,11 +3329,12 @@ class VRLeser:
                                 nur_gute=True, namensschild=True)
         if text:
             text = zusammengeklebte_trennen(text)
+            text = doppeltes_entfernen(text)
         return text, None
 
     def _fertig_machen(self, text):
         text = re.sub(r"\s+", " ", OHNE_SYMBOLE.sub(" ", text or "")).strip()
-        text = pronomen_deutsch(text)
+        text = pronomen_aufraeumen(text)
         sprache = (sprache_genau(text) or erkenne_sprache(text)) if text else "de"
         if text and sprache == "en":
             text = englisch_ausbessern(text, woerterbuch("en"))
@@ -2652,7 +3351,7 @@ class VRLeser:
                 log("Übersetzen fehlgeschlagen:", e)
                 de = None
             if de:
-                log("Übersetzt:", de[:120])
+                log("Übersetzt:", lt(de, 120))
                 text, sprache = de, "de"
         return text, sprache
 
@@ -2660,9 +3359,10 @@ class VRLeser:
         while True:
             self.q.get()
             try:
+                time.sleep(0.15)   # Zielrahmen/Tafel sind dann auch in der VR-Ansicht verschwunden
                 text, fehler = self._mitte_lesen()
                 if text:
-                    log("VR (Taste):", text[:120])
+                    log("VR (Taste):", lt(text, 120))
                 text, sprache = self._fertig_machen(text)
                 self.melden("vr_text", (text, False, sprache, fehler))
             except Exception:
@@ -2679,7 +3379,7 @@ class VRLeser:
                 continue
             start = time.time()
             try:
-                text, _ = self._mitte_lesen()
+                text, _ = self._mitte_lesen(steamvr=False)   # nicht dauernd SteamVR-Bilder
             except Exception as e:
                 log("VR-Automatik:", e)
                 text = ""
@@ -2691,7 +3391,7 @@ class VRLeser:
                     alt, wann = self.letzter_auto
                     if aehnlich(text, alt) < AEHNLICHKEIT or time.time() - wann > 120:
                         self.letzter_auto = (text, time.time())
-                        log("VR (automatisch):", text[:120])
+                        log("VR (automatisch):", lt(text, 120))
                         aus, sprache = self._fertig_machen(text)
                         self.melden("vr_text", (aus, True, sprache, None))
                     seit = 0   # nicht dauernd wiederholen
@@ -2874,6 +3574,7 @@ class App:
         self.desktop = DesktopLeser(self.leser, self.melden)
         self.vr_controller = VRController(self.einst, self.melden)
         self.vr = VRLeser(self.leser, self.melden)
+        self.vr.bild_quelle = self.vr_controller.steamvr_bild   # Ersatz, wenn die VR-Ansicht schwarz ist
         self._vr_aktiv_spricht = False
         self._desktop_aktiv = False
         self._desktop_letzter = ("", 0)
@@ -2890,11 +3591,10 @@ class App:
         self._eigene_zeit = os.path.getmtime(os.path.abspath(__file__))
         self.root.after(3000, self._auf_update_pruefen)
 
-        if not any(p.get("bereich") for p in self.einst["profile"].values()):
-            self.sprecher.sagen("Willkommen. Starte dein Spiel, bis ein Text zu sehen ist. "
-                                "Klicke dann auf Textfeld markieren, oder drücke F 8.")
+        if not self.einst.d.get("stimme_gefragt", True):
+            self.root.after(800, self._stimme_fragen)
         else:
-            self.sprecher.sagen("Lesehelfer gestartet.")
+            self._begruessen()
         if os.path.isfile(UPDATE_MERKER):
             try:
                 os.remove(UPDATE_MERKER)
@@ -2902,7 +3602,7 @@ class App:
                 pass
             log("Läuft jetzt mit Version", VERSION)
             self.sprecher.sagen("Der Lesehelfer wurde aktualisiert.", unterbrechen=False)
-        threading.Thread(target=online_update_schleife, daemon=True).start()
+        threading.Thread(target=online_update_schleife, args=(self.einst, self.melden), daemon=True).start()
 
     def _fenster_bewegt(self, e):
         if e.widget is not self.root or self.root.state() != "normal":
@@ -3009,6 +3709,14 @@ class App:
         self.leser.eigene_fenster.add(hwnd)
         self._sichtbarkeit_setzen(hwnd)
 
+        def weg(ereignis, hwnd=hwnd):
+            if ereignis.widget is fenster:   # nur das Fenster selbst, nicht seine Knöpfe
+                self.leser.eigene_fenster.discard(hwnd)
+        try:
+            fenster.bind("<Destroy>", weg, add="+")
+        except Exception:
+            pass
+
     def _sichtbarkeit_setzen(self, hwnd):
         # 0 = normal sichtbar (auch in Discord/OBS), 0x11 = in Aufnahmen unsichtbar
         wert = 0 if self.einst["in_uebertragung_sichtbar"] else 0x11
@@ -3066,7 +3774,10 @@ class App:
         # Altes Bild erst NACH dem Umstellen freigeben – sonst zeigt das Feld
         # kurz auf ein gelöschtes Bild ("pyimage… does not exist").
         alt = self.vorschau_bild
-        self.vorschau.configure(image=neu, text="")
+        # Bild VOR dem Text setzen: CustomTkinter ändert sonst zuerst den Text und stolpert dabei
+        # über ein schon gelöschtes altes Bild ("pyimage2 does not exist").
+        self.vorschau.configure(image=neu)
+        self.vorschau.configure(text="")
         self.vorschau_bild = neu
         self._vorschau_alt = alt
 
@@ -3269,6 +3980,33 @@ class App:
         self._rechner_arbeitet = False
         self.root.after(2000, self._rechner_pruefen)
 
+        ueberschrift(es, "Art der Stimme").pack(fill="x")
+        self.stimme_art_wahl = ctk.CTkSegmentedButton(
+            es, values=list(self.STIMME_WERTE), command=self._stimme_art_gewaehlt,
+            font=schrift(13, True), height=36, corner_radius=10, fg_color=KNOPF, selected_color=GRUEN,
+            selected_hover_color="#5BE79B", unselected_color=KNOPF, unselected_hover_color=GRAU,
+            text_color=TEXT, text_color_disabled=BLASS)
+        self.stimme_art_wahl.set(self.STIMME_WERTE[0 if self.einst["ki_stimmen"] else 1])
+        self.stimme_art_wahl.pack(fill="x", pady=(4, 2))
+        ctk.CTkLabel(es, text="Schöne Stimme: Der Text, der vorgelesen wird, geht an Microsoft.\n"
+                              "Einfache Stimme: Alles bleibt auf deinem PC.",
+                     font=schrift(12), text_color=BLASS, anchor="w", justify="left",
+                     wraplength=380).pack(fill="x", pady=(0, 16))
+
+        ueberschrift(es, "Updates").pack(fill="x")
+        self.update_wahl = ctk.CTkSegmentedButton(
+            es, values=["Beim Start fragen", "Aus"], command=self._updates_gewaehlt,
+            font=schrift(13, True), height=36, corner_radius=10, fg_color=KNOPF, selected_color=GRUEN,
+            selected_hover_color="#5BE79B", unselected_color=KNOPF, unselected_hover_color=GRAU,
+            text_color=TEXT, text_color_disabled=BLASS)
+        self.update_wahl.set("Aus" if self.einst.d.get("updates") == "aus" else "Beim Start fragen")
+        self.update_wahl.pack(fill="x", pady=(4, 6))
+        self.update_knopf = knopf(es, "Jetzt nach Updates suchen", self._update_jetzt_suchen)
+        self.update_knopf.pack(fill="x")
+        self.update_info = ctk.CTkLabel(es, text=f"Version {VERSION}", font=schrift(12), text_color=BLASS,
+                                        anchor="w", justify="left", wraplength=380)
+        self.update_info.pack(fill="x", pady=(2, 16))
+
         ueberschrift(es, "Fenster und Tasten").pack(fill="x")
         reihe_f = ctk.CTkFrame(es, fg_color="transparent")
         reihe_f.pack(fill="x", pady=(4, 8))
@@ -3377,7 +4115,7 @@ class App:
         self.desktop_uebers_var = tk.IntVar(value=1 if d.get("uebersetzen", True) else 0)
         ctk.CTkCheckBox(ds, text="Englische Texte ins Deutsche übersetzen", variable=self.desktop_uebers_var,
                         onvalue=1, offvalue=0,
-                        command=lambda: self._desktop_setzen("uebersetzen", bool(self.desktop_uebers_var.get())),
+                        command=lambda: self._uebersetzen_haken("desktop", bool(self.desktop_uebers_var.get())),
                         font=schrift(12), text_color="#B7BCC9", fg_color=GRUEN, hover_color="#5BE79B",
                         border_color=GRAU, checkmark_color=DUNKEL, corner_radius=6).pack(fill="x", pady=(14, 0))
         self.rahmen_var = tk.IntVar(value=1 if d.get("rahmen", True) else 0)
@@ -3391,6 +4129,11 @@ class App:
                                                   wraplength=380, justify="left", anchor="w")
         self.desktop_letzter_label.pack(fill="x", pady=(4, 0))
         self._desktop_anzeige()
+
+    def _uebersetzen_haken(self, bereich, an):
+        (self._desktop_setzen if bereich == "desktop" else self._vr_setzen)("uebersetzen", an)
+        if an:   # selbst eingeschaltet -> gleich (nochmal) versuchen, auch nach einem Fehler
+            self.leser.uebersetzer.vorbereiten(sofort=True)
 
     def _desktop_setzen(self, schluessel, wert):
         d = dict(self.einst["desktop"])
@@ -3483,6 +4226,7 @@ class App:
                 return
         self._desktop_letzter = (text, time.time())
         self.sprecher.sagen(text, unterbrechen=True, sprache=sprache)
+        self._zuletzt = dict(getattr(self, "_zuletzt", {}), desktop=text)
         self._desktop_aktiv = True
         if rechteck and self.einst["desktop"].get("rahmen", True):
             self._rahmen_zeigen(rechteck)
@@ -3595,19 +4339,43 @@ class App:
         self.vr_platz = ctk.CTkFrame(vs, fg_color="transparent", height=1)
         self.vr_platz.pack(fill="x")
 
-        ueberschrift(vs, "Größe der Blickmitte").pack(fill="x", pady=(12, 0))
-        self.vr_bereich = ctk.CTkSegmentedButton(
-            vs, values=["Klein", "Mittel", "Groß"], command=self._vr_bereich_gewaehlt,
-            font=schrift(13, True), height=36, corner_radius=10, fg_color=KNOPF, selected_color=GRUEN,
-            selected_hover_color="#5BE79B", unselected_color=KNOPF, unselected_hover_color=GRAU,
-            text_color=TEXT, text_color_disabled=BLASS)
-        self.vr_bereich.pack(fill="x", pady=(4, 0))
         self.vr_uebers_var = tk.IntVar(value=1 if v.get("uebersetzen", True) else 0)
         ctk.CTkCheckBox(vs, text="Englische Texte ins Deutsche übersetzen", variable=self.vr_uebers_var,
                         onvalue=1, offvalue=0,
-                        command=lambda: self._vr_setzen("uebersetzen", bool(self.vr_uebers_var.get())),
+                        command=lambda: self._uebersetzen_haken("vr", bool(self.vr_uebers_var.get())),
                         font=schrift(12), text_color="#B7BCC9", fg_color=GRUEN, hover_color="#5BE79B",
                         border_color=GRAU, checkmark_color=DUNKEL, corner_radius=6).pack(fill="x", pady=(12, 12))
+        ueberschrift(vs, "Text in der Brille anzeigen").pack(fill="x")
+        self.vr_tafel = ctk.CTkSegmentedButton(
+            vs, values=list(TAFEL_NAMEN.values()), command=self._vr_tafel_gewaehlt,
+            font=schrift(13, True), height=36, corner_radius=10, fg_color=KNOPF, selected_color=GRUEN,
+            selected_hover_color="#5BE79B", unselected_color=KNOPF, unselected_hover_color=GRAU,
+            text_color=TEXT, text_color_disabled=BLASS)
+        self.vr_tafel.set(TAFEL_NAMEN.get(v.get("tafel", "blick"), "Im Blickfeld"))
+        self.vr_tafel.pack(fill="x", pady=(4, 6))
+        self.vr_tafel_rahmen = ctk.CTkFrame(vs, fg_color="transparent")
+        self.vr_hand = ctk.CTkSegmentedButton(
+            self.vr_tafel_rahmen, values=["Linke Hand", "Rechte Hand", "Automatisch"],
+            command=self._vr_hand_gewaehlt,
+            font=schrift(13, True), height=34, corner_radius=10, fg_color=KNOPF, selected_color=GRUEN,
+            selected_hover_color="#5BE79B", unselected_color=KNOPF, unselected_hover_color=GRAU,
+            text_color=TEXT, text_color_disabled=BLASS)
+        self.vr_hand.set({"links": "Linke Hand", "auto": "Automatisch"}.get(v.get("tafel_hand"), "Rechte Hand"))
+        self.vr_immer_var = tk.IntVar(value=1 if v.get("tafel_immer") else 0)
+        self.vr_immer = ctk.CTkCheckBox(
+            self.vr_tafel_rahmen, text="Am Handgelenk immer sichtbar", variable=self.vr_immer_var,
+            onvalue=1, offvalue=0, command=lambda: self._vr_setzen("tafel_immer", bool(self.vr_immer_var.get())),
+            font=schrift(12), text_color="#B7BCC9", fg_color=GRUEN, hover_color="#5BE79B",
+            border_color=GRAU, checkmark_color=DUNKEL, corner_radius=6)
+        self.vr_tafel_knoepfe = ctk.CTkFrame(self.vr_tafel_rahmen, fg_color="transparent")
+        ctk.CTkLabel(self.vr_tafel_knoepfe, text="Verschieben: in der Brille mit der Griff-Taste greifen.",
+                     font=schrift(12), text_color=BLASS, anchor="w", justify="left",
+                     wraplength=380).pack(fill="x", pady=(0, 4))
+        knopf(self.vr_tafel_knoepfe, "↺  Lage zurücksetzen", self._vr_tafel_zuruecksetzen,
+              width=200).pack(anchor="w")
+        self.vr_tafel_platz = ctk.CTkFrame(vs, fg_color="transparent", height=12)
+        self.vr_tafel_platz.pack(fill="x")
+        self._vr_tafel_anzeige()
         ueberschrift(vs, "Zuletzt gelesen").pack(fill="x")
         self.vr_letzter_label = ctk.CTkLabel(vs, text="Noch nichts.", font=schrift(13), text_color="#B7BCC9",
                                              wraplength=380, justify="left", anchor="w")
@@ -3631,7 +4399,6 @@ class App:
         self.vr_taste_rahmen.pack_forget()
         self.vr_auto_rahmen.pack_forget()
         (self.vr_auto_rahmen if auto else self.vr_taste_rahmen).pack(fill="x", before=self.vr_platz)
-        self.vr_bereich.set({"klein": "Klein", "gross": "Groß"}.get(v.get("bereich"), "Mittel"))
         taste = self.einst["tasten"].get("vr")
         teile = ["Controller: rechten Stick drücken (Standard – in SteamVR änderbar)"]
         if taste:
@@ -3649,8 +4416,50 @@ class App:
         self._vr_anzeige()
         self._vr_zustand()
 
-    def _vr_bereich_gewaehlt(self, wert):
-        self._vr_setzen("bereich", {"Klein": "klein", "Groß": "gross"}.get(wert, "mittel"))
+    def _vr_tafel_probe(self):
+        if self.einst["vr"].get("tafel", "blick") != "aus" and self.einst["modus"] == "vr":
+            self.vr_controller.tafel_zeigen("So sieht die Texttafel aus.")   # kurze Probe in der Brille
+
+    def _vr_tafel_anzeige(self):
+        """Hand-Auswahl und Verschiebe-Knöpfe nur zeigen, wenn die Tafel an ist."""
+        if not hasattr(self, "vr_tafel_rahmen"):
+            return
+        wo = self.einst["vr"].get("tafel", "blick")
+        self.vr_tafel_rahmen.pack_forget()
+        self.vr_hand.pack_forget()
+        self.vr_tafel_knoepfe.pack_forget()
+        if wo == "aus":
+            return
+        self.vr_tafel_rahmen.pack(fill="x", before=self.vr_tafel_platz)
+        self.vr_immer.pack_forget()
+        if wo == "hand":
+            self.vr_hand.pack(fill="x", pady=(0, 6))
+            self.vr_immer.pack(fill="x", pady=(0, 8))
+        self.vr_tafel_knoepfe.pack(fill="x")
+
+    def _vr_tafel_gewaehlt(self, wert):
+        wo = {n: k for k, n in TAFEL_NAMEN.items()}.get(wert, "blick")
+        self._vr_setzen("tafel", wo)
+        self._vr_tafel_anzeige()
+        self._vr_tafel_probe()
+
+    def _vr_hand_gewaehlt(self, wert):
+        self._vr_setzen("tafel_hand", {"Linke Hand": "links", "Automatisch": "auto"}.get(wert, "rechts"))
+        self._vr_tafel_probe()
+
+    def _vr_tafel_zuruecksetzen(self):
+        wo = self.einst["vr"].get("tafel", "blick")
+        alle = dict(self.einst["vr"].get("tafel_lagen") or {})
+        for k in (["hand_links", "hand_rechts"] if wo == "hand" else ["blick"]):
+            alle.pop(k, None)
+        self._vr_setzen("tafel_lagen", alle)
+        self._vr_tafel_probe()
+
+    def _n_vr_tafel_lage(self, wert):
+        schluessel, matrix = wert
+        alle = dict(self.einst["vr"].get("tafel_lagen") or {})
+        alle[schluessel] = matrix
+        self._vr_setzen("tafel_lagen", alle)
 
     def _vr_wartezeit_geaendert(self, v, label):
         v = int(round(float(v)))
@@ -3703,6 +4512,31 @@ class App:
                             "So geht es von Hand: SteamVR → Einstellungen → Controller → "
                             "Controllerbelegungen verwalten → Lesehelfer.", parent=self.root)
 
+    def _n_vr_druck(self, _):
+        """Controller-Taste gedrückt: läuft gerade Sprache, sofort stoppen; sonst wird beim
+        Loslassen gelesen (solange gehalten wird, zeigt die Brille den Zielrahmen)."""
+        self._vr_gestoppt = False
+        if self._vr_aktiv_spricht and self.sprecher.beschaeftigt():
+            self.sprecher.stoppen()
+            self._vr_aktiv_spricht = False
+            self.vr_controller.tafel_zeigen("")
+            self._vr_gestoppt = True
+        elif self.einst["modus"] == "vr":
+            # kurz warten, bis der Rahmen in der VR-Ansicht zu sehen ist, dann suchen
+            threading.Timer(0.35, self.vr.ziel_suchen).start()
+
+    def _n_vr_ziel_box(self, wert):
+        bereich, box = wert
+        alle = dict(self.einst["vr"].get("ziel_boxen") or {})
+        if alle.get(bereich) != box:
+            alle[bereich] = box
+            self._vr_setzen("ziel_boxen", alle)
+
+    def _n_vr_los(self, _):
+        if not getattr(self, "_vr_gestoppt", False):
+            self.vr_taste()
+        self._vr_gestoppt = False
+
     def vr_taste(self):
         if self.einst["modus"] != "vr":
             self.einblendung("VR-Vorlesen: erst Reiter VR öffnen", GELB)
@@ -3710,6 +4544,7 @@ class App:
         if self._vr_aktiv_spricht and self.sprecher.beschaeftigt():
             self.sprecher.stoppen()
             self._vr_aktiv_spricht = False
+            self.vr_controller.tafel_zeigen("")
             return
         log("VR-Taste gedrückt")
         self.vr.anfragen()
@@ -3727,23 +4562,11 @@ class App:
                 self.sprecher.sagen(meldung)
             return
         self.sprecher.sagen(text, unterbrechen=True, sprache=sprache)
+        self._zuletzt = dict(getattr(self, "_zuletzt", {}), vr=text)
         self._vr_aktiv_spricht = True
+        self.vr_controller.tafel_zeigen(text)
         kurz = text if len(text) <= 200 else text[:197].rsplit(" ", 1)[0] + " …"
         self.vr_letzter_label.configure(text=f"„{kurz}“", text_color=TEXT)
-
-    def _kommt_bald(self, eltern, symbol, titel, text, punkte):
-        box = karte(eltern)
-        box.pack(fill="x", pady=(0, 16))
-        ctk.CTkLabel(box, text=symbol, font=schrift(34), text_color=BLASS).pack(pady=(22, 4))
-        ctk.CTkLabel(box, text="Kommt bald", font=schrift(12, True), text_color="#F3E3BD",
-                     fg_color="#2A2213", corner_radius=12, height=26, width=110).pack(pady=(0, 8))
-        ctk.CTkLabel(box, text=titel, font=schrift(18, True), text_color=TEXT).pack()
-        ctk.CTkLabel(box, text=text, font=schrift(13), text_color="#B7BCC9", wraplength=340,
-                     justify="center").pack(padx=16, pady=(6, 20))
-        ueberschrift(eltern, "Geplant").pack(fill="x")
-        for punkt in punkte:
-            ctk.CTkLabel(eltern, text="•  " + punkt, font=schrift(13), text_color="#B7BCC9", anchor="w",
-                         justify="left", wraplength=380).pack(fill="x", pady=(4, 0))
 
     def _regler(self, eltern, name, von, bis, wert, befehl):
         rahmen = ctk.CTkFrame(eltern, fg_color="transparent")
@@ -3790,7 +4613,14 @@ class App:
         self.markier_knopf.configure(text="Textfeld markieren (" +
                                      taste_anzeigen(self.einst["tasten"]["markieren"]) + ")")
         if not prof.get("bereich"):
+            # CustomTkinter nimmt das Bild bei image=None nicht aus dem Feld -> selbst leeren,
+            # sonst zeigt das Feld danach auf ein gelöschtes Bild
+            try:
+                self.vorschau._label.configure(image="")
+            except Exception:
+                pass
             self.vorschau.configure(image=None, text="Noch kein Textfeld markiert")
+            self._vorschau_alt = self.vorschau_bild
             self.vorschau_bild = None
         if self.mini:
             self.mini_pause.configure(text="❚❚" if not p else "▶", fg_color=GRUEN if not p else GRAU,
@@ -3856,7 +4686,131 @@ class App:
         except Exception as e:
             log("Einblendung geht nicht:", e)
 
+    # -------------------------------------------------------- Begrüßung / Stimme (Datenschutz)
+    def _begruessen(self):
+        if not any(p.get("bereich") for p in self.einst["profile"].values()):
+            self.sprecher.sagen("Willkommen. Starte dein Spiel, bis ein Text zu sehen ist. "
+                                "Klicke dann auf Textfeld markieren, oder drücke F 8.")
+        else:
+            self.sprecher.sagen("Lesehelfer gestartet.")
+
+    STIMME_WERTE = ("Schöne Stimme (Internet)", "Einfache Stimme (nur PC)")
+
+    def _stimme_setzen(self, online):
+        self.einst["ki_stimmen"] = bool(online)
+        self.einst["stimme_gefragt"] = True
+        self.einst.speichern()
+        log("Stimme gewählt:", "schön (Internet, Microsoft)" if online else "einfach (nur PC)")
+        try:
+            self.stimme_art_wahl.set(self.STIMME_WERTE[0 if online else 1])
+        except Exception:
+            pass
+
+    def _stimme_art_gewaehlt(self, wert):
+        self._stimme_setzen(wert == self.STIMME_WERTE[0])
+
+    def _stimme_fragen(self):
+        """Allererster Start: fragen, ob die Online-Stimmen (Microsoft) benutzt werden dürfen.
+        Fenster schließen = einfache Stimme (dann geht nichts ins Internet)."""
+        f = ctk.CTkToplevel(self.root, fg_color=BG)
+        f.title("Lesehelfer – Stimme")
+        f.resizable(False, False)
+        f.after(200, f.lift)
+        self.fenster_anmelden(f)
+        erledigt = {"ja": False}
+
+        def waehlen(online):
+            if erledigt["ja"]:
+                return
+            erledigt["ja"] = True
+            self.sprecher.stoppen()
+            self._stimme_setzen(online)
+            try:
+                f.grab_release()
+                f.destroy()
+            except Exception:
+                pass
+            self._begruessen()
+
+        f.protocol("WM_DELETE_WINDOW", lambda: waehlen(False))
+        ctk.CTkLabel(f, text="Welche Stimme soll der Lesehelfer benutzen?", font=schrift(18, True),
+                     text_color=TEXT, wraplength=440, justify="left").pack(anchor="w", padx=22, pady=(20, 14))
+        for online, titel, text in (
+                (True, "🌐  Schöne Stimme (Internet)",
+                 "Klingt natürlich. Dafür wird der Text, der vorgelesen wird, an Microsoft geschickt."),
+                (False, "💻  Einfache Stimme (nur auf deinem PC)",
+                 "Klingt etwas wie ein Roboter. Dafür bleibt alles auf deinem PC.")):
+            k = karte(f)
+            k.pack(fill="x", padx=22, pady=6)
+            knopf(k, titel, lambda o=online: waehlen(o), haupt=online, height=46,
+                  font=schrift(15, True)).pack(fill="x", padx=12, pady=(12, 6))
+            ctk.CTkLabel(k, text=text, font=schrift(13), text_color=BLASS, wraplength=400,
+                         justify="left").pack(anchor="w", padx=14, pady=(0, 12))
+        ctk.CTkLabel(f, text="Du kannst das jederzeit in den Einstellungen ändern.", font=schrift(12),
+                     text_color=BLASS).pack(anchor="w", padx=22, pady=(8, 20))
+        try:
+            f.transient(self.root)
+            f.after(300, f.grab_set)
+        except Exception:
+            pass
+        # Frage auch vorlesen (mit der einfachen Stimme, es ist ja noch nichts erlaubt)
+        self.sprecher.sagen("Welche Stimme soll der Lesehelfer benutzen? "
+                            "Oben: Schöne Stimme aus dem Internet. Sie klingt natürlich. "
+                            "Dafür wird der Text, der vorgelesen wird, an Microsoft geschickt. "
+                            "Unten: Einfache Stimme, nur auf deinem PC. Sie klingt etwas wie ein Roboter. "
+                            "Dafür bleibt alles auf deinem PC. "
+                            "Du kannst das jederzeit in den Einstellungen ändern.", sprache="de")
+
     # -------------------------------------------------------- Prozessor / Grafikkarte
+    # -------------------------------------------------------- Updates
+    def _updates_gewaehlt(self, wert):
+        self.einst["updates"] = "aus" if wert == "Aus" else "fragen"
+        self.einst.speichern()
+
+    def _update_jetzt_suchen(self):
+        if getattr(self, "_update_sucht", False):
+            return
+        self._update_sucht = True
+        self.update_info.configure(text="Suche nach Updates …")
+
+        def suchen():
+            try:
+                gefunden = online_update_suchen()
+                if gefunden:
+                    self.melden("update_gefunden", (gefunden[0], gefunden[1], True))
+                else:
+                    self.melden("update_info", f"Du hast schon die neueste Version ({VERSION}).")
+            except UpdateVerworfen:
+                self.melden("update_info", "Update gefunden, aber die Sicherheitsprüfung ist fehlgeschlagen "
+                                           "– es wurde nicht installiert.")
+            except Exception as e:
+                log("Update-Suche:", e)
+                self.melden("update_info", "Keine Verbindung zur Update-Seite. Bitte später nochmal versuchen.")
+            self._update_sucht = False
+        threading.Thread(target=suchen, daemon=True).start()
+
+    def _n_update_info(self, text):
+        self.update_info.configure(text=text)
+        self.sprecher.sagen(text.replace("(", "").replace(")", ""))
+
+    def _n_update_gefunden(self, wert):
+        neu, daten, von_hand = wert
+        self.update_info.configure(text=f"Neue Version gefunden: {neu}")
+        self.sprecher.sagen(f"Es gibt eine neue Version vom Lesehelfer. Jetzt aktualisieren?")
+        ja = messagebox.askyesno("Lesehelfer", f"Es gibt eine neue Version ({neu}).\n\nJetzt aktualisieren?\n"
+                                 "Der Lesehelfer startet danach kurz neu.", parent=self.root)
+        if ja:
+            try:
+                online_update_installieren(neu, daten)
+                self.update_info.configure(text=f"Version {neu} wird installiert …")
+            except Exception as e:
+                log("Update installieren:", e)
+                self.update_info.configure(text="Das Update hat nicht geklappt.")
+        else:
+            self.einst["update_abgelehnt"] = neu   # beim Start nicht nochmal fragen (Knopf geht weiter)
+            self.einst.speichern()
+            self.update_info.configure(text=f"Version {VERSION} – Update {neu} später möglich.")
+
     def _rechner_info_setzen(self, extra=None):
         ocr = getattr(self.leser, "ocr", None)
         jetzt = geraet_name(ocr.geraet) if hasattr(ocr, "geraet") else "…"
@@ -3950,9 +4904,22 @@ class App:
         if modus != "aus":
             self.rueckmeldung("weiter")
 
+    def _nochmal_sagen(self, text):
+        """Text erneut vorlesen – in der Sprache, in der er geschrieben ist."""
+        if text:
+            self.sprecher.sagen(text, sprache=sprache_genau(text) or "de")
+
     def wiederholen(self):
-        if self.leser.letzter:
-            self.sprecher.sagen(self.leser.letzter)
+        """Den zuletzt vorgelesenen Text des gerade offenen Bereichs (Spiele / Desktop / VR) wiederholen."""
+        zuletzt = getattr(self, "_zuletzt", {})
+        if self.einst["modus"] in ("desktop", "vr"):
+            text = zuletzt.get(self.einst["modus"], "")
+        else:
+            text = self.leser.letzter
+        if text:
+            self._nochmal_sagen(text)
+        else:
+            self.sprecher.sagen("Hier wurde noch nichts vorgelesen.")
 
     def stimme_setzen(self, k):
         self.einst["stimme"] = k
@@ -3976,39 +4943,14 @@ class App:
         self.sprecher.sagen("So klinge ich mit diesen Einstellungen." if sprechsprache(self.einst.profil) == "de"
                             else "This is how I sound with these settings.")
 
-    def schrift_umschalten(self):
-        p = self.einst.profil
-        folge = {"auto": "hell", "hell": "dunkel", "dunkel": "auto"}
-        p["schrift"] = folge[p.get("schrift", "auto")]
-        self.einst.speichern()
-        self.leser.zuruecksetzen.set()
-        self._anzeige_aktualisieren()
-        self.sprecher.sagen({"auto": "Schrift automatisch.", "hell": "Helle Schrift.",
-                             "dunkel": "Dunkle Schrift."}[p["schrift"]])
-
     def _spiel_uebersetzen_setzen(self):
         an = bool(self.spiel_uebers_var.get())
         self.einst.profil["uebersetzen"] = an
         if an:
-            self.leser.uebersetzer.vorbereiten()
+            self.leser.uebersetzer.vorbereiten(sofort=True)
         self.einst.speichern()
         self.leser.zuruecksetzen.set()
         self.sprecher.sagen("Englische Texte werden übersetzt." if an else "Übersetzung aus.")
-
-    def sprache_umschalten(self):
-        """Deutsch -> Englisch -> Englisch übersetzt ins Deutsche -> Deutsch"""
-        p = self.einst.profil
-        if p.get("uebersetzen"):
-            p["sprache"], p["uebersetzen"] = "de", False
-        elif p.get("sprache", "de") == "de":
-            p["sprache"], p["uebersetzen"] = "en", False
-        else:
-            p["sprache"], p["uebersetzen"] = "en", True
-            self.leser.uebersetzer.vorbereiten()
-        self.einst.speichern()
-        self.leser.zuruecksetzen.set()
-        self._anzeige_aktualisieren()
-        self.probe()
 
     # -------------------------------------------------------- Spiel-Profile
     MENUE_NEU = "+ Neues Spiel …"
@@ -4250,7 +5192,7 @@ class App:
         for t in reversed(self.verlauf):
             ctk.CTkButton(liste, text=t, anchor="w", fg_color="transparent", hover_color=KNOPF, text_color=TEXT,
                           font=schrift(13), corner_radius=8, height=36, cursor="hand2",
-                          command=lambda t=t: self.sprecher.sagen(t)).pack(fill="x", padx=4, pady=2)
+                          command=lambda t=t: self._nochmal_sagen(t)).pack(fill="x", padx=4, pady=2)
 
     # -------------------------------------------------------- Tasten
     def tasten_registrieren(self):
@@ -4295,6 +5237,10 @@ class App:
 
         def zu():
             self.tasten_fenster = None
+            if self.taste_wird_gelesen:   # Erfassung läuft noch: verwerfen, Tasten wieder einschalten
+                self._taste_verwerfen = True
+                self.taste_wird_gelesen = False
+                self.tasten_registrieren()
             f.destroy()
         f.protocol("WM_DELETE_WINDOW", zu)
 
@@ -4323,6 +5269,9 @@ class App:
         if self.taste_wird_gelesen:
             return
         self.taste_wird_gelesen = True
+        self._taste_verwerfen = False
+        self._taste_nr = getattr(self, "_taste_nr", 0) + 1
+        nr = self._taste_nr
         self.tasten_knoepfe[funktion].configure(text="Taste drücken …", text_color=GRUEN, fg_color=GRUEN_HELL,
                                                 border_color=GRUEN)
         try:
@@ -4335,10 +5284,17 @@ class App:
                 t = keyboard.read_hotkey(suppress=False)
             except Exception:
                 t = "esc"
-            self.melden("taste", (funktion, t))
+            self.melden("taste", (funktion, t, nr))
         threading.Thread(target=lesen, daemon=True).start()
 
-    def _taste_gelesen(self, funktion, t):
+    def _taste_gelesen(self, funktion, t, nr=None):
+        if nr is not None and nr != getattr(self, "_taste_nr", nr):   # ältere Abfrage -> nicht zuweisen
+            log("Alte Tasten-Abfrage verworfen")
+            return
+        if getattr(self, "_taste_verwerfen", False):   # Fenster war schon zu -> nichts zuweisen
+            self._taste_verwerfen = False
+            log("Tasten-Erfassung verworfen (Fenster geschlossen)")
+            return
         self.taste_wird_gelesen = False
         if t in ("delete", "entf", "backspace"):
             self.einst["tasten"][funktion] = ""
@@ -4379,7 +5335,14 @@ class App:
         try:
             pfad = os.path.abspath(__file__)
             # Beim Wechsel Prozessor/Grafikkarte wartet das Lesen absichtlich – kein Neustart
-            haengt = (time.time() - self.leser.puls > 20) and not getattr(self, "_rechner_arbeitet", False)
+            haengt = ((time.time() - self.leser.puls > 20) and not getattr(self, "_rechner_arbeitet", False)
+                      and not getattr(self.leser, "aufgegeben", False))
+            if haengt and not waechter_neustart_erlaubt():
+                if not getattr(self, "_waechter_gemeldet", False):
+                    log("Das Lesen hängt – aber schon 2 Neustarts in dieser Stunde, kein weiterer")
+                    self.melden("fehler", "Das Lesen hängt. Bitte den Lesehelfer neu starten.")
+                    self._waechter_gemeldet = True
+                haengt = False
             if haengt:
                 log("Das Lesen hängt seit über 20 Sekunden – starte neu")
             if haengt or os.path.getmtime(pfad) != self._eigene_zeit:
@@ -4403,6 +5366,11 @@ class App:
             keyboard.unhook_all()
         except Exception:
             pass
+        try:
+            import shutil
+            shutil.rmtree(self.sprecher.ordner, ignore_errors=True)   # Stimm-Dateien weg
+        except Exception:
+            pass
         self.root.destroy()
 
     def los(self):
@@ -4412,6 +5380,19 @@ class App:
 def aufraeumen():
     """Alte Dateien aus früheren Versionen in die neue Ordnerstruktur bringen bzw. entfernen."""
     import shutil
+    # Stimm-Dateien (MP3 der vorgelesenen Sätze) früherer Starts im Windows-Temp-Ordner löschen.
+    # Eine alte Instanz ist hier schon beendet (alte_instanz_beenden), darum alle.
+    try:
+        import tempfile
+        temp = tempfile.gettempdir()
+        for name in os.listdir(temp):
+            pfad = os.path.join(temp, name)
+            if name.startswith("vorleser_") and os.path.isdir(pfad):
+                shutil.rmtree(pfad, ignore_errors=True)
+            elif name.startswith("lesehelfer_vr_") and os.path.isfile(pfad):
+                os.remove(pfad)
+    except Exception:
+        pass
     # Einstellungen und Sprachmodelle in daten\ verschieben
     for alt, neu in ((os.path.join(BASIS, "einstellungen.json"), EINST_DATEI),
                      (os.path.join(BASIS, "modelle"), os.path.join(DATEN, "modelle"))):
@@ -4498,10 +5479,87 @@ def _versions_tupel(v):
         return (0,)
 
 
-def online_update_pruefen():
-    """Schaut auf der GitHub-Seite nach einer neueren Version. Gibt es eine, wird sie geladen,
-    geprüft (Prüfsumme, fehlerfrei übersetzbar, richtige Versionsnummer) und über die eigene
-    Programmdatei geschrieben. Den Neustart erledigt dann die normale Update-Prüfung."""
+def ed25519_pruefen(oeffentlich, nachricht, unterschrift):
+    """Prüft eine Ed25519-Unterschrift (RFC 8032) – ohne Zusatzpaket, nur mit Python."""
+    import hashlib
+    p = 2 ** 255 - 19
+    q = 2 ** 252 + 27742317777372353535851937790883648493
+    d = -121665 * pow(121666, p - 2, p) % p
+    wurzel_m1 = pow(2, (p - 1) // 4, p)
+
+    def x_aus_y(y):
+        xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+        x = pow(xx, (p + 3) // 8, p)
+        if (x * x - xx) % p:
+            x = x * wurzel_m1 % p
+        if (x * x - xx) % p:
+            return None
+        return p - x if x % 2 else x
+
+    def punkt(b):
+        y = int.from_bytes(b, "little") & ((1 << 255) - 1)
+        if y >= p:
+            return None
+        x = x_aus_y(y)
+        if x is None or (x == 0 and b[31] >> 7):
+            return None
+        if (x & 1) != (b[31] >> 7):
+            x = p - x
+        return (x, y, 1, x * y % p)
+
+    def plus(P, Q):
+        a = (P[1] - P[0]) * (Q[1] - Q[0]) % p
+        b = (P[1] + P[0]) * (Q[1] + Q[0]) % p
+        c = 2 * P[3] * Q[3] * d % p
+        e = 2 * P[2] * Q[2] % p
+        E, F, G, H = b - a, e - c, e + c, b + a
+        return (E * F % p, G * H % p, F * G % p, E * H % p)
+
+    def mal(s, P):
+        Q = (0, 1, 1, 0)
+        while s:
+            if s & 1:
+                Q = plus(Q, P)
+            P = plus(P, P)
+            s >>= 1
+        return Q
+
+    def gleich(P, Q):
+        return (P[0] * Q[2] - Q[0] * P[2]) % p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % p == 0
+
+    try:
+        if len(oeffentlich) != 32 or len(unterschrift) != 64:
+            return False
+        A, R = punkt(oeffentlich), punkt(unterschrift[:32])
+        S = int.from_bytes(unterschrift[32:], "little")
+        if A is None or R is None or S >= q:
+            return False
+        by = 4 * pow(5, p - 2, p) % p
+        bx = x_aus_y(by)
+        B = (bx, by, 1, bx * by % p)
+        h = int.from_bytes(hashlib.sha512(unterschrift[:32] + oeffentlich + nachricht).digest(), "little") % q
+        return gleich(mal(S, B), plus(R, mal(h, A)))
+    except Exception:
+        return False
+
+
+def update_unterschrift_gueltig(version, pruefsumme, unterschrift_hex):
+    try:
+        unterschrift = bytes.fromhex(unterschrift_hex)
+    except Exception:
+        return False
+    nachricht = f"lesehelfer|{version}|{pruefsumme.lower()}".encode()
+    return any(ed25519_pruefen(bytes.fromhex(k), nachricht, unterschrift) for k in UPDATE_SCHLUESSEL)
+
+
+class UpdateVerworfen(Exception):
+    """Ein neueres Update wurde gefunden, hat aber die Prüfung nicht bestanden."""
+
+
+def online_update_suchen():
+    """Schaut auf der GitHub-Seite nach einer neueren Version und prüft sie gründlich
+    (Prüfsumme, digitale Unterschrift, fehlerfrei übersetzbar, richtige Versionsnummer).
+    -> (version, daten) wenn ein gültiges Update da ist, sonst None. Fehler -> Ausnahme."""
     import hashlib
     import urllib.request
     kopf = {"User-Agent": "Lesehelfer/" + VERSION, "Cache-Control": "no-cache"}
@@ -4518,17 +5576,30 @@ def online_update_pruefen():
             info[k.strip()] = v.strip()
     neu = info.get("version", "")
     if _versions_tupel(neu) <= _versions_tupel(VERSION):
-        return False
+        return None
     log("Neue Version im Internet:", neu, "(jetzt:", VERSION + ")")
+    if not update_unterschrift_gueltig(neu, info.get("sha256", ""), info.get("signatur", "")):
+        log("Update verworfen: Unterschrift fehlt oder passt nicht")
+        raise UpdateVerworfen("Unterschrift fehlt oder passt nicht")
     daten = holen("programm/lesehelfer.py")
     if hashlib.sha256(daten).hexdigest().lower() != info.get("sha256", "").lower():
         log("Update verworfen: Prüfsumme passt nicht")
-        return False
-    text = daten.decode("utf-8")
-    compile(text, "lesehelfer.py", "exec")
+        raise UpdateVerworfen("Prüfsumme passt nicht")
+    try:
+        text = daten.decode("utf-8")
+        compile(text, "lesehelfer.py", "exec")
+    except Exception as e:
+        log("Update verworfen: Programm fehlerhaft:", e)
+        raise UpdateVerworfen("Programm fehlerhaft")
     if f'VERSION = "{neu}"' not in text:
         log("Update verworfen: Versionsnummer passt nicht")
-        return False
+        raise UpdateVerworfen("Versionsnummer passt nicht")
+    return neu, daten
+
+
+def online_update_installieren(neu, daten):
+    """Geprüftes Update über die eigene Programmdatei schreiben – den Neustart erledigt die
+    normale Datei-Überwachung."""
     pfad = os.path.abspath(__file__)
     tmp = pfad + ".neu"
     with open(tmp, "wb") as f:
@@ -4537,18 +5608,40 @@ def online_update_pruefen():
         f.write(neu)
     os.replace(tmp, pfad)
     log("Update", neu, "installiert – Neustart folgt")
-    return True
 
 
-def online_update_schleife():
+def online_update_schleife(einst, melden):
+    """Beim Start (nach 20 s) und dann alle 6 Stunden – nur wenn "Fragen" eingestellt ist.
+    Gefundene Updates werden NICHT selbst installiert: die Oberfläche fragt zuerst."""
     time.sleep(20)   # erst in Ruhe starten lassen
     while True:
-        try:
-            if online_update_pruefen():
-                return
-        except Exception as e:
-            log("Update-Prüfung (Internet):", e)
+        if einst.d.get("updates", "fragen") == "fragen":
+            try:
+                gefunden = online_update_suchen()
+                if gefunden and gefunden[0] != einst.d.get("update_abgelehnt"):
+                    melden("update_gefunden", (gefunden[0], gefunden[1], False))
+            except Exception as e:
+                log("Update-Prüfung (Internet):", e)
         time.sleep(UPDATE_ABSTAND)
+
+
+def waechter_neustart_erlaubt():
+    """Höchstens 2 Neustarts durch den Wächter pro Stunde (merkt sich die Zeiten in daten)."""
+    pfad = os.path.join(DATEN, "waechter_neustarts.json")
+    jetzt = time.time()
+    try:
+        with open(pfad, encoding="utf-8") as f:
+            zeiten = [z for z in json.load(f) if jetzt - z < 3600]
+    except Exception:
+        zeiten = []
+    if len(zeiten) >= 2:
+        return False
+    try:
+        with open(pfad, "w", encoding="utf-8") as f:
+            json.dump(zeiten + [jetzt], f)
+    except Exception:
+        pass
+    return True
 
 
 def paketinfo_schreiben():

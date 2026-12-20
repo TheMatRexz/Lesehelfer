@@ -3,6 +3,22 @@ chcp 65001 >nul
 cd /d "%~dp0"
 title Lesehelfer
 
+rem Wurde die Datei direkt im ZIP doppelgeklickt? Dann fehlt alles andere daneben.
+if not exist "%~dp0programm\lesehelfer.py" (
+  color 4F
+  echo.
+  echo  ============================================================
+  echo     BITTE ZUERST DAS ZIP ENTPACKEN!
+  echo  ============================================================
+  echo.
+  echo   1. Dieses Fenster schliessen.
+  echo   2. Rechtsklick auf die ZIP-Datei - "Alle extrahieren..." - "Extrahieren".
+  echo   3. Im neuen Ordner "Lesehelfer_starten.bat" doppelklicken.
+  echo.
+  pause
+  exit /b 1
+)
+
 rem Komplettpaket: eingebautes Python im Ordner "python" - dann ist alles schon dabei
 if exist "%~dp0python\pythonw.exe" (
   start "" "%~dp0python\pythonw.exe" "%~dp0programm\lesehelfer.py"
@@ -68,9 +84,11 @@ if exist "%ProgramFiles%\Python314\python.exe" (
   set "PYVER=314"
   exit /b
 )
-for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do if exist "%%D\python.exe" set "PY=%%D\python.exe"
-if defined PY exit /b
-for /d %%D in ("%ProgramFiles%\Python3*") do if exist "%%D\python.exe" set "PY=%%D\python.exe"
+rem Sonst die neueste passende Version nehmen (3.15 geht nicht: Texterkennung laeuft dort nicht)
+for %%V in (313 312 311) do (
+  if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
+  if not defined PY if exist "%ProgramFiles%\Python%%V\python.exe" set "PY=%ProgramFiles%\Python%%V\python.exe"
+)
 if defined PY exit /b
 for /f "delims=" %%P in ('where python 2^>nul ^| findstr /v /i "WindowsApps"') do if not defined PY set "PY=%%P"
 exit /b

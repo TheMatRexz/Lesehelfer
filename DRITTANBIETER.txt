@@ -1,0 +1,84 @@
+LESEHELFER - BAUSTEINE VON ANDEREN (Drittanbieter-Lizenzen)
+==============================================================
+
+Der Lesehelfer selbst steht unter der MIT-Lizenz (siehe Datei LICENSE).
+Er benutzt aber viele Bausteine, die andere Leute geschrieben haben.
+Diese Bausteine haben ihre eigenen Lizenzen. Die vollständigen Lizenztexte
+liegen im Ordner "lizenzen" - für jeden Baustein ein eigener Unterordner.
+
+ÜBERSETZUNG UND TEXTERKENNUNG (Modelle)
+- Übersetzungsmodell Englisch -> Deutsch (Argos Translate, Version 1.3)
+  Lizenz: MIT oder CC0 (laut Argos Translate, github.com/argosopentech/argos-translate/issues/533).
+  Trainiert mit Daten aus dem OPUS-Projekt (opus.nlpl.eu).
+  Enthält einen Satztrenner von Stanza (Stanford NLP), Lizenz: Apache-2.0.
+- Texterkennung: RapidOCR mit PaddleOCR-Modellen (PP-OCR), Lizenz: Apache-2.0.
+- Python 3.14 (Python Software Foundation), Lizenz: PSF License.
+
+STIMME
+- edge-tts (Lizenz: LGPLv3). Es bleibt als Python-Quelltext im Ordner und kann
+  jederzeit gegen eine andere Fassung ausgetauscht werden.
+  Hinweis: edge-tts benutzt den Vorlese-Dienst von Microsoft Edge über das Internet.
+  Das ist kein offizieller Dienst für andere Programme. Er kann sich ändern oder wegfallen.
+  Dann nimmt der Lesehelfer die Windows-Stimme.
+
+ALLE PYTHON-BAUSTEINE
+
+Baustein                                Version               Lizenz
+------------------------------------------------------------------------------------------
+aiohappyeyeballs                        2.7.1                 PSF-2.0
+aiohttp                                 3.14.5                Apache-2.0 AND MIT
+aiosignal                               1.4.0                 Apache 2.0
+attrs                                   26.1.0                MIT
+certifi                                 2026.10.23            MPL-2.0
+charset_normalizer                      3.5.2                 MIT
+colorama                                0.4.6                 BSD License
+colorlog                                6.12.0                MIT License
+comtypes                                1.5.0                 MIT
+ctranslate2                             4.9.0                 MIT
+customtkinter                           6.0.0                 Creative Commons Zero v1.0 Universal
+darkdetect                              0.8.0                 BSD-3-Clause
+edge_tts                                7.3.1                 GNU Lesser General Public License v3 (LGPLv3)
+flatbuffers                             25.12.19              Apache 2.0
+frozenlist                              1.8.0                 Apache-2.0
+idna                                    3.20                  BSD-3-Clause
+keyboard                                0.13.5                MIT
+mpmath                                  1.3.0                 BSD
+mss                                     10.2.0                MIT License
+multidict                               7.2.1                 Apache-2.0
+numpy                                   2.5.4                 BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+omegaconf                               2.4.0                 BSD License
+onnxruntime_directml                    1.24.4                MIT License
+opencv_python_headless                  5.0.0.93              Apache 2.0
+openvr                                  2.12.1401             BSD
+packaging                               26.3                  Apache-2.0 OR BSD-2-Clause
+pillow                                  13.0.0                MIT-CMU
+pip                                     26.2.2                MIT
+propcache                               0.5.4                 Apache-2.0
+protobuf                                7.36.2                3-Clause BSD License
+pyclipper                               1.4.0                 MIT
+pyspellchecker                          0.9.1                 MIT
+pywin32                                 312                   PSF
+pyyaml                                  6.0.3                 MIT
+rapidocr                                3.10.0                Apache-2.0
+requests                                2.34.2                Apache-2.0
+sentencepiece                           0.2.3                 Apache-2.0
+shapely                                 2.2.0                 BSD-3-Clause
+six                                     1.17.0                MIT
+sympy                                   1.14.0                BSD
+tabulate                                0.10.0                MIT
+tqdm                                    4.70.1                MPL-2.0 AND MIT
+typing_extensions                       4.16.0                PSF-2.0
+uiautomation                            2.0.29                Apache 2.0
+urllib3                                 2.8.0                 MIT
+winocr                                  0.0.15                MIT License
+winrt_runtime                           4.1.0                 MIT
+winrt_windows_foundation                4!10.0.28000.2957     MIT
+winrt_windows_foundation_collections    4!10.0.28000.2957     MIT
+winrt_windows_globalization             4!10.0.28000.2957     MIT
+winrt_windows_graphics_imaging          4!10.0.28000.2957     MIT
+winrt_windows_media_ocr                 4!10.0.28000.2957     MIT
+winrt_windows_storage_streams           4!10.0.28000.2957     MIT
+yarl                                    1.25.1                Apache-2.0
+
+Fragen oder ein Lizenzhinweis fehlt? Bitte auf GitHub melden:
+https://github.com/TheMatRexz/Lesehelfer

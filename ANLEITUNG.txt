@@ -1,6 +1,8 @@
 LESEHELFER  -  liest Texte aus Spielen, vom Desktop und in VR laut vor
 =====================================================================
 
+>> Ausführliche Anleitung mit Bildern: ANLEITUNG.pdf (im selben Ordner)
+
 STARTEN
 Doppelklick auf "Lesehelfer_starten.bat". Mehr muss man nicht anklicken.
 - Kommt eine blaue Warnung "Der Computer wurde durch Windows geschützt":
@@ -46,7 +48,10 @@ VORLESEN IN VR (Reiter "VR", z. B. Oculus Rift S mit SteamVR)
   oder in SteamVR: Einstellungen -> Controller -> Controllerbelegungen verwalten -> Lesehelfer.
 - Im Spiel: auf einen Text schauen, Taste drücken -> der Text in der Blickmitte wird vorgelesen.
   Nochmal drücken stoppt. "Automatisch": liest Texte, die eine Weile ruhig in der Blickmitte liegen.
-- "Größe der Blickmitte": wie groß der Bereich um die Mitte ist, in dem gesucht wird.
+- Taste gedrückt HALTEN: ein grüner Rahmen zeigt, wo gelesen wird. Text in den Rahmen bringen,
+  Taste LOSLASSEN -> der Text im Rahmen wird vorgelesen.
+- "Text in der Brille anzeigen": den vorgelesenen Text als Tafel im Blickfeld oder an der Hand zeigen.
+  Verschieben: Hand an die Tafel, Griff-Taste halten, hinschieben, loslassen.
 
 PROZESSOR ODER GRAFIKKARTE (Reiter "Einstellungen")
 - Automatisch: Grafikkarte, nur in VR der Prozessor (die Brille braucht die Grafikkarte selbst).
@@ -56,8 +61,7 @@ PROZESSOR ODER GRAFIKKARTE (Reiter "Einstellungen")
 TASTEN (änderbar unter "Tasten")
   F9   Pause / weiter          F10  Letzten Satz nochmal
   F7   Frau / Mann             F8   Textfeld markieren
-  Strg+Q  Beenden
-  Text unter der Maus / VR: frei, selbst festlegen (Entf entfernt eine Taste wieder)
+  Beenden / Text unter der Maus / VR: frei, selbst festlegen (Entf entfernt eine Taste wieder)
 
 ORDNER
   programm\    das Programm selbst
@@ -65,8 +69,33 @@ ORDNER
   eigene_toene\ hier eigene Töne für Pause/Weiter ablegen (siehe LIESMICH.txt)
   protokoll\   ein Protokoll pro Start (die letzten 10) - bei Problemen die neueste Datei weitergeben
 
+UPDATES (Reiter "Einstellungen")
+- "Beim Start fragen": Der Lesehelfer schaut im Internet (GitHub) nach einer neuen Version und
+  fragt dich, bevor er etwas installiert. "Aus": er schaut gar nicht nach.
+- "Jetzt nach Updates suchen": sofort nachschauen.
+- Jedes Update ist digital unterschrieben. Ohne passende Unterschrift wird es nicht installiert.
+
+ART DER STIMME (Reiter "Einstellungen")
+- Beim allerersten Start fragt der Lesehelfer, welche Stimme er benutzen soll.
+- "Schöne Stimme (Internet)": klingt natürlich, der Text geht dafür an Microsoft.
+- "Einfache Stimme (nur PC)": klingt etwas wie ein Roboter, alles bleibt auf deinem PC.
+- Ohne Internet kommt immer die einfache Stimme.
+
+DATENSCHUTZ - was geht ins Internet?
+  Der Lesehelfer arbeitet fast komplett auf deinem PC.
+  Bilder vom Bildschirm, erkannter Text und die Übersetzung bleiben bei dir.
+  Nur zwei Dinge brauchen das Internet:
+  1. Schöne Stimme: Der Text, der vorgelesen wird, geht an Microsoft.
+     Microsoft macht daraus die Sprache.
+     Ausschalten: Einstellungen -> Art der Stimme -> "Einfache Stimme (nur PC)".
+  2. Update-Suche: Beim Start fragt der Lesehelfer bei GitHub nach,
+     ob es eine neue Version gibt. Dabei sieht GitHub deine Internet-Adresse.
+     Ausschalten: Einstellungen -> Updates -> "Aus".
+  Gespeichert wird der vorgelesene Text NICHT: Im Ordner "protokoll" steht
+  nur, wie lang ein Text war. Der Verlauf ist nach dem Beenden weg, die
+  Sprachdateien der schönen Stimme werden beim Beenden gelöscht.
+  Der Entwickler des Lesehelfers bekommt KEINE Daten von dir.
+
 GUT ZU WISSEN
-- Die schönen Stimmen brauchen Internet. Ohne Internet kommt eine einfache Windows-Stimme.
-- Texterkennung und Übersetzung laufen komplett auf dem PC.
 - Spiel im Fenster oder "randlosen Vollbild" spielen, nicht im "exklusiven Vollbild".
 - Funktioniert nur unter Windows 10 oder 11.
